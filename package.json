@@ -6,6 +6,8 @@
   "scripts": {
     "icons": "node scripts/generate-icons.mjs",
     "build": "node scripts/build.mjs",
-    "test": "node --test tests/theory.test.mjs tests/patterns.test.mjs tests/grading.test.mjs tests/staffSvg.test.mjs tests/pwa.test.mjs"
+    "test": "node --test tests/theory.test.mjs tests/patterns.test.mjs tests/grading.test.mjs tests/staffSvg.test.mjs tests/pwa.test.mjs",
+    "publish": "node scripts/publish.mjs",
+    "publish:dry": "node scripts/publish.mjs --dry-run"
   }
 }

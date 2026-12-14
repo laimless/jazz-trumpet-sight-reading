@@ -63,6 +63,20 @@ GitHubで新しいリポジトリ（Public 推奨：無料プランでも GitHub
 一度オンラインで開くと `sw.js` が自動でオフライン用キャッシュを保存するため、以降は圏外でも起動できます。
 ※ iPhone の Web Audio API は**本体側面の消音（マナー）スイッチが ON だと音が出ない**ため、音を鳴らす際は消音解除し、電車内などではアプリ右上の **🔇 無音モード** をご利用ください。
 
+### 自動公開コマンド（次回からの更新）
+`.gh-pages.json` とグローバルスキル `github-pages-publish` を連携済みです。Googleドライブ内に `.git` を作らず、ビルド・全テスト・GitHub Pages への反映を1コマンドで実行できます。
+
+```powershell
+# 変更内容の確認のみ（push しない）
+node scripts/publish.mjs --dry-run
+
+# ビルド・全テスト・コミット・GitHub Pages へ自動公開
+node scripts/publish.mjs
+
+# コミットメッセージを指定して公開
+node scripts/publish.mjs --message "Update sight-reading patterns"
+```
+
 ### 開発・テスト・再ビルド
 Node.js v18+（確認環境: v22.17.0）で外部パッケージのインストール不要で動作します。
 
