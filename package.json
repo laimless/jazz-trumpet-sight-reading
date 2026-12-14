@@ -1,0 +1,11 @@
+{
+  "name": "jazz-trumpet-sight-reading",
+  "version": "1.0.0",
+  "description": "Smartphone-first offline Jazz Trumpet Sight-Reading Trainer (Bb staff + Concert chord notation)",
+  "type": "module",
+  "scripts": {
+    "icons": "node scripts/generate-icons.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/theory.test.mjs tests/patterns.test.mjs tests/grading.test.mjs tests/staffSvg.test.mjs tests/pwa.test.mjs"
+  }
+}

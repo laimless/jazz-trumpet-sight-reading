@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Jazz Trumpet 初見トレ">
+  <rect x="0" y="0" width="512" height="512" rx="104" fill="#0F141E"/>
+  <rect x="22" y="22" width="468" height="468" rx="88" fill="none" stroke="#F59E0B" stroke-width="10" opacity="0.88"/>
+  <!-- 5 staff lines -->
+  <g stroke="#334155" stroke-width="6" stroke-linecap="round">
+    <line x1="76" y1="168" x2="436" y2="168"/>
+    <line x1="76" y1="212" x2="436" y2="212"/>
+    <line x1="76" y1="256" x2="436" y2="256"/>
+    <line x1="76" y1="300" x2="436" y2="300"/>
+    <line x1="76" y1="344" x2="436" y2="344"/>
+  </g>
+  <!-- Beamed jazz eighth notes -->
+  <g fill="#F59E0B" stroke="#F59E0B" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="176" cy="322" rx="38" ry="26" transform="rotate(-18 176 322)" stroke="none"/>
+    <ellipse cx="326" cy="278" rx="38" ry="26" transform="rotate(-18 326 278)" stroke="none"/>
+    <line x1="208" y1="316" x2="208" y2="152" stroke-width="18"/>
+    <line x1="358" y1="272" x2="358" y2="122" stroke-width="18"/>
+    <polygon points="200,144 366,112 366,144 200,176" stroke="none"/>
+  </g>
+</svg>
