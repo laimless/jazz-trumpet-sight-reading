@@ -1,7 +1,6 @@
 {
   "repoUrl": "https://github.com/laimless/jazz-trumpet-sight-reading.git",
   "branch": "main",
-  "buildCommand": ["node", "scripts/build.mjs"],
   "testCommand": [
     "node",
     "--test",
@@ -11,5 +10,5 @@
     "tests/staffSvg.test.mjs",
     "tests/pwa.test.mjs"
   ],
-  "exclude": [".git", "node_modules", ".DS_Store", "Thumbs.db"]
+  "exclude": [".git", "node_modules", ".DS_Store", "Thumbs.db", "template.html", "build.mjs"]
 }

@@ -16,6 +16,7 @@ export function createDefaultState() {
     settings: {
       activeTab: 'tap', // 'tap' | 'flash'
       silentMode: false,
+      tapSoundEnabled: true,
       showChords: true,
       latencyOffsetMs: 0,
       tapLevel: 1,

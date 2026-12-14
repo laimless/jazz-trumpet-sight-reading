@@ -1,4 +1,4 @@
-// Web Audio API synthesizer, lookahead scheduler, and Silent Mode transport.
+// Web Audio API synthesizer, acoustic output clock sync, lookahead scheduler, and calibration metronome.
 
 import { DEFAULT_SWING_RATIO, beatToSeconds } from './grading.js';
 
@@ -6,24 +6,32 @@ export function midiToFreq(midi) {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
+export function normalizeEventTimeStamp(eventTimeStampMs) {
+  const perfNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (typeof eventTimeStampMs === 'number' && Math.abs(eventTimeStampMs - perfNow) < 5000) {
+    return eventTimeStampMs;
+  }
+  return perfNow;
+}
+
 export function createAudioEngine() {
   let audioCtx = null;
   let masterGain = null;
   let noiseBuffer = null;
   let silentMode = false;
+  let tapSoundEnabled = true;
 
   const activeNodes = new Set();
   let lookaheadTimer = null;
   let rafId = null;
   let isRunning = false;
-  let stopCallback = null;
 
   function ensureContext() {
     if (silentMode) return null;
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return null;
-      audioCtx = new Ctx();
+      audioCtx = new Ctx({ latencyHint: 'interactive' });
       masterGain = audioCtx.createGain();
       masterGain.gain.value = 0.85;
       masterGain.connect(audioCtx.destination);
@@ -32,6 +40,30 @@ export function createAudioEngine() {
       audioCtx.resume().catch(() => {});
     }
     return audioCtx;
+  }
+
+  // Maps an optional DOMHighResTimeStamp (performance.now epoch) to the exact acoustic output clock in AudioContext seconds.
+  function getOutputClockTime(ctx, eventTimeStampMs = null) {
+    const perfMs = normalizeEventTimeStamp(eventTimeStampMs);
+    const nowMs = performance.now();
+    const deltaSec = (perfMs - nowMs) / 1000;
+
+    if (ctx && typeof ctx.getOutputTimestamp === 'function') {
+      try {
+        const ts = ctx.getOutputTimestamp();
+        if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+          return ts.contextTime + (perfMs - ts.performanceTime) / 1000;
+        }
+      } catch (_e) {
+        // Fallback below
+      }
+    }
+
+    if (ctx) {
+      const latency = ctx.outputLatency || ctx.baseLatency || 0;
+      return ctx.currentTime + deltaSec - latency;
+    }
+    return perfMs / 1000;
   }
 
   function ensureNoiseBuffer(ctx) {
@@ -67,6 +99,10 @@ export function createAudioEngine() {
 
   function isSilent() {
     return silentMode;
+  }
+
+  function setTapSoundEnabled(flag) {
+    tapSoundEnabled = Boolean(flag);
   }
 
   function playTrumpetNote(concertMidi, startTime, durationSec, velocity = 0.42) {
@@ -150,25 +186,26 @@ export function createAudioEngine() {
     });
   }
 
-  function playWoodClick(startTime, accented = false) {
+  function playWoodClick(startTime, accented = false, quick = false) {
     if (silentMode) return;
     const ctx = ensureContext();
     if (!ctx || !masterGain) return;
 
+    const dur = quick ? 0.025 : 0.05;
     const osc = ctx.createOscillator();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(accented ? 1280 : 940, startTime);
-    osc.frequency.exponentialRampToValueAtTime(accented ? 640 : 480, startTime + 0.04);
+    osc.frequency.setValueAtTime(accented ? 1320 : 960, startTime);
+    osc.frequency.exponentialRampToValueAtTime(accented ? 660 : 500, startTime + dur * 0.8);
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(accented ? 0.32 : 0.2, startTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.055);
+    gain.gain.setValueAtTime(accented ? 0.3 : 0.19, startTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
 
     osc.connect(gain);
     gain.connect(masterGain);
     osc.start(startTime);
-    osc.stop(startTime + 0.06);
-    trackNode(osc, startTime + 0.07);
+    osc.stop(startTime + dur + 0.01);
+    trackNode(osc, startTime + dur + 0.02);
   }
 
   function playRideCymbal(startTime, accent = false) {
@@ -221,10 +258,10 @@ export function createAudioEngine() {
   }
 
   function playTapClick() {
-    if (silentMode) return;
+    if (silentMode || !tapSoundEnabled) return;
     const ctx = ensureContext();
     if (!ctx) return;
-    playWoodClick(ctx.currentTime, true);
+    playWoodClick(ctx.currentTime, true, true);
   }
 
   function stopAll() {
@@ -250,11 +287,6 @@ export function createAudioEngine() {
       }
     });
     activeNodes.clear();
-    if (stopCallback) {
-      const cb = stopCallback;
-      stopCallback = null;
-      cb();
-    }
   }
 
   function playPhrasePreview(phrase, { withBacking = true, tempoScale = 1, onNoteActive, onComplete } = {}) {
@@ -267,10 +299,9 @@ export function createAudioEngine() {
 
     const ctx = silentMode ? null : ensureContext();
     const useAudioClock = Boolean(ctx && !silentMode);
-    const startClock = useAudioClock ? ctx.currentTime + 0.05 : performance.now() / 1000 + 0.05;
+    const startClock = useAudioClock ? ctx.currentTime + 0.06 : performance.now() / 1000 + 0.06;
     isRunning = true;
 
-    // Schedule chords & melody
     if (useAudioClock) {
       scaledPhrase.bars.forEach((bar, bIdx) => {
         const barStart = startClock + bIdx * 4 * secPerBeat;
@@ -286,7 +317,6 @@ export function createAudioEngine() {
         }
       });
 
-      // Schedule non-tied melody notes across ties
       const bars = scaledPhrase.bars;
       for (let b = 0; b < bars.length; b += 1) {
         const events = bars[b].events;
@@ -320,7 +350,6 @@ export function createAudioEngine() {
       }
     }
 
-    // Visual tracking loop
     const noteTimeline = [];
     scaledPhrase.bars.forEach((bar, bIdx) => {
       bar.events.forEach((ev) => {
@@ -332,7 +361,7 @@ export function createAudioEngine() {
 
     function tick() {
       if (!isRunning) return;
-      const now = useAudioClock ? ctx.currentTime : performance.now() / 1000;
+      const now = useAudioClock ? getOutputClockTime(ctx) : performance.now() / 1000;
       const elapsed = now - startClock;
 
       if (elapsed >= totalSec + 0.12) {
@@ -390,12 +419,11 @@ export function createAudioEngine() {
 
     const ctx = silentMode ? null : ensureContext();
     const useAudioClock = Boolean(ctx && !silentMode);
-    const startClock = useAudioClock ? ctx.currentTime + 0.08 : performance.now() / 1000 + 0.08;
+    const startClock = useAudioClock ? ctx.currentTime + 0.12 : performance.now() / 1000 + 0.12;
     const phraseStartClock = startClock + countInBeats * secPerBeat;
 
     isRunning = true;
 
-    // Lookahead scheduler for rhythm section + chords + optional melody guide
     let nextBeatToSchedule = 0;
     const scheduleAheadSec = 0.14;
 
@@ -419,7 +447,6 @@ export function createAudioEngine() {
         playRideCymbal(t, beatInBar === 0 || beatInBar === 2);
         if (beatInBar === 1 || beatInBar === 3) {
           playHiHatChick(t);
-          // Swing skip note on beat 2& and 4&
           playRideCymbal(t + DEFAULT_SWING_RATIO * secPerBeat, false);
         }
       } else {
@@ -449,14 +476,16 @@ export function createAudioEngine() {
       }, 25);
     }
 
-    function getElapsedPhraseSec() {
-      const now = useAudioClock ? ctx.currentTime : performance.now() / 1000;
-      return now - phraseStartClock;
+    function getElapsedPhraseSec(eventTimeStampMs = null) {
+      const clockSec = useAudioClock
+        ? getOutputClockTime(ctx, eventTimeStampMs)
+        : normalizeEventTimeStamp(eventTimeStampMs) / 1000;
+      return clockSec - phraseStartClock;
     }
 
     function frameLoop() {
       if (!isRunning) return;
-      const now = useAudioClock ? ctx.currentTime : performance.now() / 1000;
+      const now = useAudioClock ? getOutputClockTime(ctx) : performance.now() / 1000;
       const fromStart = now - startClock;
       const totalDurationSec = totalBeats * secPerBeat;
 
@@ -475,7 +504,7 @@ export function createAudioEngine() {
       const countInBeat = isCountIn ? Math.max(1, Math.min(4, Math.floor(Math.max(0, fromStart) / secPerBeat) + 1)) : 4;
       const phraseBeatFloat = Math.max(0, elapsedPhraseSec / secPerBeat);
       const barIndex = Math.min(phrase.bars.length - 1, Math.floor(phraseBeatFloat / 4));
-      const beatInBar = phraseBeatFloat - barIndex * 4;
+      const beatInBar = Math.min(4, phraseBeatFloat - barIndex * 4);
 
       if (onFrame) {
         onFrame({
@@ -498,13 +527,88 @@ export function createAudioEngine() {
     };
   }
 
+  function startCalibrationMetronome({ beats = 8, bpm = 100, onBeat, onComplete } = {}) {
+    stopAll();
+    const secPerBeat = 60 / bpm;
+    const ctx = ensureContext();
+    const useAudioClock = Boolean(ctx && !silentMode);
+    const startClock = useAudioClock ? ctx.currentTime + 0.15 : performance.now() / 1000 + 0.15;
+
+    isRunning = true;
+    let nextBeat = 0;
+
+    if (useAudioClock) {
+      lookaheadTimer = setInterval(() => {
+        if (!isRunning) return;
+        const horizon = ctx.currentTime + 0.14;
+        while (nextBeat < beats) {
+          const bt = startClock + nextBeat * secPerBeat;
+          if (bt > horizon) break;
+          playWoodClick(bt, nextBeat % 4 === 0);
+          nextBeat += 1;
+        }
+      }, 25);
+    }
+
+    let lastNotifiedBeat = -1;
+    function tick() {
+      if (!isRunning) return;
+      const now = useAudioClock ? getOutputClockTime(ctx) : performance.now() / 1000;
+      const elapsed = now - startClock;
+      if (elapsed >= beats * secPerBeat + 0.25) {
+        isRunning = false;
+        if (lookaheadTimer !== null) {
+          clearInterval(lookaheadTimer);
+          lookaheadTimer = null;
+        }
+        if (onComplete) onComplete();
+        return;
+      }
+
+      if (elapsed >= 0) {
+        const curBeat = Math.min(beats - 1, Math.floor(elapsed / secPerBeat));
+        if (curBeat !== lastNotifiedBeat) {
+          lastNotifiedBeat = curBeat;
+          if (onBeat) onBeat(curBeat + 1, beats);
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    }
+
+    rafId = requestAnimationFrame(tick);
+
+    return {
+      getBeatOffsetMs(eventTimeStampMs = null) {
+        const tapClock = useAudioClock
+          ? getOutputClockTime(ctx, eventTimeStampMs)
+          : normalizeEventTimeStamp(eventTimeStampMs) / 1000;
+        let bestIdx = 0;
+        let bestDiffSec = Infinity;
+        for (let i = 0; i < beats; i += 1) {
+          const expected = startClock + i * secPerBeat;
+          const diff = tapClock - expected;
+          if (Math.abs(diff) < Math.abs(bestDiffSec)) {
+            bestDiffSec = diff;
+            bestIdx = i;
+          }
+        }
+        return {
+          beatIndex: bestIdx,
+          offsetMs: Math.round(bestDiffSec * 1000),
+        };
+      },
+    };
+  }
+
   return {
     setSilent,
     isSilent,
+    setTapSoundEnabled,
     playTapClick,
     playStartingHint,
     playPhrasePreview,
     startSwingTapTransport,
+    startCalibrationMetronome,
     stopAll,
     isRunning: () => isRunning,
   };

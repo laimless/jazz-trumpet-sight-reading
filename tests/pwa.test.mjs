@@ -50,26 +50,51 @@ test('Generated PNG icons and SVG icon are valid', () => {
   assert.ok(svg.startsWith('<svg') && svg.endsWith('</svg>'));
 });
 
-test('sw.js precaches relative assets without root-absolute paths', () => {
+test('sw.js v2 precaches all multi-file ES module assets and every precache URL exists on disk', () => {
   const swPath = path.join(ROOT_DIR, 'sw.js');
   const swCode = fs.readFileSync(swPath, 'utf8');
   // Validate JS syntax
   // eslint-disable-next-line no-new-func
   new Function(swCode);
 
-  for (const asset of ['./', './index.html', './manifest.json', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png']) {
+  assert.ok(swCode.includes("jazz-trumpet-sr-v2"), 'sw.js must bump cache version to v2');
+
+  const expectedAssets = [
+    './',
+    './index.html',
+    './manifest.json',
+    './src/styles/app.css',
+    './src/modules/theory.js',
+    './src/modules/patterns.js',
+    './src/modules/grading.js',
+    './src/modules/staffSvg.js',
+    './src/modules/audio.js',
+    './src/modules/storage.js',
+    './src/modules/app.js',
+    './icons/icon.svg',
+    './icons/icon-192.png',
+    './icons/icon-512.png',
+  ];
+
+  for (const asset of expectedAssets) {
     assert.ok(swCode.includes(`'${asset}'`), `sw.js must precache ${asset}`);
+    if (asset !== './') {
+      const diskPath = path.join(ROOT_DIR, asset.replace(/^\.\//, ''));
+      assert.ok(fs.existsSync(diskPath), `Precached asset missing on disk: ${diskPath}`);
+    }
   }
   assert.ok(!swCode.includes("'/index.html'"), 'sw.js must not hardcode root-absolute /index.html');
 });
 
-test('Built index.html includes PWA links, SW registration, and GitHub Pages helper files exist', () => {
+test('Multi-file index.html loads native CSS/ES modules, PWA tags, and GitHub Pages helper files exist', () => {
   const html = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
   assert.ok(html.includes('./manifest.json'));
   assert.ok(html.includes('./icons/icon-192.png'));
   assert.ok(html.includes('apple-mobile-web-app-capable'));
-  assert.ok(html.includes("register('./sw.js')"));
-  assert.ok(!html.includes('{{STYLES}}') && !html.includes('{{SCRIPTS}}'));
+  assert.ok(html.includes('./src/styles/app.css'));
+  assert.ok(html.includes('<script type="module" src="./src/modules/app.js"></script>'));
+  assert.ok(html.includes('btnCalibStart'));
+  assert.ok(html.includes('btnToggleTapSound'));
 
   assert.ok(fs.existsSync(path.join(ROOT_DIR, '.nojekyll')));
   assert.ok(fs.existsSync(path.join(ROOT_DIR, '.gitignore')));

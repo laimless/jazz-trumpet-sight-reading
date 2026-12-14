@@ -1,11 +1,11 @@
-// Swing timing calculation, tap onset matching, and session result grading.
+// Swing timing calculation, rapid-tap onset matching, and session result grading.
 
 export const DEFAULT_SWING_RATIO = 0.64;
 
 export const TIMING_THRESHOLDS_MS = {
-  perfect: 55,
-  good: 110,
-  window: 180,
+  perfect: 50,
+  good: 100,
+  window: 160,
 };
 
 export function applyFeelToBeat(beat, feel = 'swing', swingRatio = DEFAULT_SWING_RATIO) {
@@ -77,22 +77,50 @@ export function extractTargetOnsets(phrase, swingRatio = DEFAULT_SWING_RATIO) {
 
 export function judgeTap(tapSec, targets, alreadyJudgedMap, latencyOffsetMs = 0) {
   const adjustedTapSec = tapSec - latencyOffsetMs / 1000;
-  const windowSec = TIMING_THRESHOLDS_MS.window / 1000;
+  const maxWindowSec = TIMING_THRESHOLDS_MS.window / 1000;
 
   let bestTarget = null;
   let bestAbsDiff = Infinity;
   let bestSignedDiffMs = 0;
 
+  // Pass 1: Voronoi partition bounded by midpoints to adjacent targets so rapid eighths/triplets never steal neighbor slots.
   for (let i = 0; i < targets.length; i += 1) {
     const target = targets[i];
     if (alreadyJudgedMap && alreadyJudgedMap[target.eventId]) continue;
 
-    const signedDiffSec = adjustedTapSec - target.expectedSec;
-    const absDiff = Math.abs(signedDiffSec);
-    if (absDiff <= windowSec && absDiff < bestAbsDiff) {
-      bestAbsDiff = absDiff;
-      bestTarget = target;
-      bestSignedDiffMs = Math.round(signedDiffSec * 1000);
+    const leftBound =
+      i > 0
+        ? Math.max(target.expectedSec - maxWindowSec, (targets[i - 1].expectedSec + target.expectedSec) / 2)
+        : target.expectedSec - maxWindowSec;
+    const rightBound =
+      i < targets.length - 1
+        ? Math.min(target.expectedSec + maxWindowSec, (target.expectedSec + targets[i + 1].expectedSec) / 2)
+        : target.expectedSec + maxWindowSec;
+
+    if (adjustedTapSec >= leftBound - 1e-6 && adjustedTapSec <= rightBound + 1e-6) {
+      const signedDiffSec = adjustedTapSec - target.expectedSec;
+      const absDiff = Math.abs(signedDiffSec);
+      if (absDiff < bestAbsDiff) {
+        bestAbsDiff = absDiff;
+        bestTarget = target;
+        bestSignedDiffMs = Math.round(signedDiffSec * 1000);
+      }
+    }
+  }
+
+  // Pass 2: Fallback if neighbor slot was already judged or user tapped slightly past midpoint.
+  if (!bestTarget) {
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      if (alreadyJudgedMap && alreadyJudgedMap[target.eventId]) continue;
+
+      const signedDiffSec = adjustedTapSec - target.expectedSec;
+      const absDiff = Math.abs(signedDiffSec);
+      if (absDiff <= maxWindowSec && absDiff < bestAbsDiff) {
+        bestAbsDiff = absDiff;
+        bestTarget = target;
+        bestSignedDiffMs = Math.round(signedDiffSec * 1000);
+      }
     }
   }
 

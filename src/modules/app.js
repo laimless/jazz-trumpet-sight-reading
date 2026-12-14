@@ -3,7 +3,14 @@
 import { ALL_KEY_IDS, KEYS, getKeyDef, pickKeyId } from './theory.js';
 import { clonePhraseWithTempo, generateFlashPhrase, generateSwingTapPhrase } from './patterns.js';
 import { extractTargetOnsets, judgeTap, summarizeTapResults } from './grading.js';
-import { renderPhraseSvg } from './staffSvg.js';
+import {
+  appendSvgJudgment,
+  getStaffLayout,
+  renderPhraseSvg,
+  setSvgActiveNote,
+  setSvgLookAheadBar,
+  updateSvgPlayhead,
+} from './staffSvg.js';
 import { createAudioEngine } from './audio.js';
 import {
   getWeakKeys,
@@ -18,6 +25,7 @@ export function initSightReadingApp() {
   const state = loadAppState();
   const audio = createAudioEngine();
   audio.setSilent(state.settings.silentMode);
+  audio.setTapSoundEnabled(state.settings.tapSoundEnabled !== false);
 
   // DOM References
   const btnSilentToggle = document.getElementById('btnSilentToggle');
@@ -33,6 +41,7 @@ export function initSightReadingApp() {
   const lblTapTempo = document.getElementById('lblTapTempo');
   const btnTapLookAhead = document.getElementById('btnTapLookAhead');
   const btnToggleChords = document.getElementById('btnToggleChords');
+  const btnToggleTapSound = document.getElementById('btnToggleTapSound');
   const lblTapKeyHint = document.getElementById('lblTapKeyHint');
   const lblTapPhase = document.getElementById('lblTapPhase');
   const btnTapStopTop = document.getElementById('btnTapStopTop');
@@ -89,7 +98,7 @@ export function initSightReadingApp() {
   const btnFlashRestartSession = document.getElementById('btnFlashRestartSession');
   const btnFlashReviewQueue = document.getElementById('btnFlashReviewQueue');
 
-  // Modal DOM
+  // Modal & Calibration DOM
   const modalStats = document.getElementById('modalStats');
   const btnCloseStats = document.getElementById('btnCloseStats');
   const kpiToday = document.getElementById('kpiToday');
@@ -100,12 +109,18 @@ export function initSightReadingApp() {
   const btnPracticeWeakKey = document.getElementById('btnPracticeWeakKey');
   const rngLatencyOffset = document.getElementById('rngLatencyOffset');
   const lblLatencyOffset = document.getElementById('lblLatencyOffset');
+  const btnCalibStart = document.getElementById('btnCalibStart');
+  const calibPanel = document.getElementById('calibPanel');
+  const lblCalibStatus = document.getElementById('lblCalibStatus');
+  const btnCalibStop = document.getElementById('btnCalibStop');
+  const btnCalibTap = document.getElementById('btnCalibTap');
   const btnResetStats = document.getElementById('btnResetStats');
   const lblPwaStatus = document.getElementById('lblPwaStatus');
   const btnInstallPwa = document.getElementById('btnInstallPwa');
 
   // Runtime State
   let tapPhrase = null;
+  let tapLayout = null;
   let tapStatus = 'idle'; // 'idle' | 'running' | 'preview' | 'done'
   let tapTransport = null;
   let tapTargets = [];
@@ -114,16 +129,20 @@ export function initSightReadingApp() {
   let tapToastTimer = null;
 
   let flashPhrase = null;
+  let flashLayout = null;
   let flashState = 'viewing'; // 'viewing' | 'hidden' | 'revealed' | 'sessionDone'
   let flashTimerId = null;
   let flashDeadlineMs = 0;
   let flashSessionIndex = 1;
   let flashSessionCounts = { good: 0, almost: 0, retry: 0 };
   let flashActiveEventId = null;
-  let flashPlayhead = null;
+
+  let calibSession = null;
+  let calibOffsets = [];
+  let calibSeenBeats = new Set();
+
   let flashReviewMode = false;
 
-  // Populate Key Selectors
   function populateKeySelectors() {
     const commonGroups = [
       { value: 'staple', label: '定番4キー (B♭/F/E♭/C)' },
@@ -150,8 +169,20 @@ export function initSightReadingApp() {
       .join('');
   }
 
+  function stopCalibration() {
+    if (calibSession) {
+      audio.stopAll();
+      calibSession = null;
+    }
+    calibOffsets = [];
+    calibSeenBeats = new Set();
+    if (calibPanel) calibPanel.classList.add('hidden');
+  }
+
   function stopAllTimersAndAudio() {
     audio.stopAll();
+    calibSession = null;
+    if (calibPanel) calibPanel.classList.add('hidden');
     if (flashTimerId !== null) {
       clearInterval(flashTimerId);
       flashTimerId = null;
@@ -190,18 +221,21 @@ export function initSightReadingApp() {
     if (tapToastTimer !== null) clearTimeout(tapToastTimer);
     tapToastTimer = setTimeout(() => {
       tapLiveToast.className = 'tap-toast';
-    }, 520);
+    }, 450);
   }
 
   function renderTapStaff(opts = {}) {
     if (!tapPhrase) return;
-    tapStaffContainer.innerHTML = renderPhraseSvg(tapPhrase, {
+    const renderOpts = {
       showChords: state.settings.showChords,
+      showJudgmentSpace: true,
       judgments: opts.showJudgments ? tapJudgments : null,
       hiddenBarIndex: opts.hiddenBarIndex ?? null,
       playhead: opts.playhead ?? null,
       activeEventId: opts.activeEventId ?? null,
-    });
+    };
+    tapLayout = getStaffLayout(tapPhrase, renderOpts);
+    tapStaffContainer.innerHTML = renderPhraseSvg(tapPhrase, renderOpts);
   }
 
   function syncTapSettingsUi() {
@@ -222,6 +256,12 @@ export function initSightReadingApp() {
     btnTapLookAhead.setAttribute('aria-pressed', String(s.tapLookAhead));
     btnToggleChords.classList.toggle('active', s.showChords);
     btnToggleChords.setAttribute('aria-pressed', String(s.showChords));
+    if (btnToggleTapSound) {
+      const tapSoundOn = s.tapSoundEnabled !== false;
+      btnToggleTapSound.classList.toggle('active', tapSoundOn);
+      btnToggleTapSound.setAttribute('aria-pressed', String(tapSoundOn));
+      btnToggleTapSound.textContent = tapSoundOn ? '🔊 タップ音' : '🔇 タップ音OFF';
+    }
   }
 
   function setTapUiMode(mode) {
@@ -253,13 +293,12 @@ export function initSightReadingApp() {
     barTapProgress.style.width = '0%';
     updateBeatDots(0);
     setTapUiMode('idle');
-    renderTapStaff();
+    renderTapStaff({ showJudgments: false });
   }
 
   function startSwingTapRun() {
     if (!tapPhrase) createNewTapPhrase();
     stopAllTimersAndAudio();
-    // Ensure tempo/feel reflects current slider before starting
     tapPhrase = clonePhraseWithTempo(tapPhrase, state.settings.tapTempo);
     tapPhrase.feel = state.settings.tapFeel;
     tapTargets = extractTargetOnsets(tapPhrase);
@@ -267,31 +306,58 @@ export function initSightReadingApp() {
     tapExtraCount = 0;
     setTapUiMode('running');
 
+    // Render SVG ONCE before starting transport; zero innerHTML during playback!
+    renderTapStaff({ showJudgments: false, hiddenBarIndex: null, playhead: null });
+
+    let lastPhaseText = '';
+    let lastBeatDot = -1;
+    let lastPct = -1;
+    let lastHiddenBar = null;
+
     tapTransport = audio.startSwingTapTransport(tapPhrase, {
       playMelodyGuide: false,
       onFrame: (frame) => {
-        barTapProgress.style.width = `${Math.round(frame.progressRatio * 100)}%`;
+        const pct = Math.round(frame.progressRatio * 100);
+        if (pct !== lastPct) {
+          lastPct = pct;
+          barTapProgress.style.width = `${pct}%`;
+        }
+
         if (frame.isCountIn) {
-          lblTapPhase.textContent = `カウントイン: ${frame.countInBeat} / 4`;
-          updateBeatDots(frame.countInBeat);
-          renderTapStaff({
-            showJudgments: false,
-            hiddenBarIndex: null,
-            playhead: null,
-          });
+          const phaseStr = `カウントイン: ${frame.countInBeat} / 4`;
+          if (phaseStr !== lastPhaseText) {
+            lastPhaseText = phaseStr;
+            lblTapPhase.textContent = phaseStr;
+          }
+          if (frame.countInBeat !== lastBeatDot) {
+            lastBeatDot = frame.countInBeat;
+            updateBeatDots(frame.countInBeat);
+          }
+          if (lastHiddenBar !== null) {
+            lastHiddenBar = null;
+            setSvgLookAheadBar(tapStaffContainer, null);
+          }
+          updateSvgPlayhead(tapStaffContainer, tapPhrase, tapLayout, null, 0);
         } else {
-          const curBeat = Math.floor(frame.beatInBar) + 1;
-          lblTapPhase.textContent = `演奏中: 小節 ${frame.barIndex + 1} / ${tapPhrase.bars.length}`;
-          updateBeatDots(curBeat);
+          const curBeat = Math.min(4, Math.floor(frame.beatInBar) + 1);
+          const phaseStr = `演奏中: 小節 ${frame.barIndex + 1} / ${tapPhrase.bars.length}`;
+          if (phaseStr !== lastPhaseText) {
+            lastPhaseText = phaseStr;
+            lblTapPhase.textContent = phaseStr;
+          }
+          if (curBeat !== lastBeatDot) {
+            lastBeatDot = curBeat;
+            updateBeatDots(curBeat);
+          }
           const hideBar =
             state.settings.tapLookAhead && frame.barIndex < tapPhrase.bars.length - 1
               ? frame.barIndex
               : null;
-          renderTapStaff({
-            showJudgments: true,
-            hiddenBarIndex: hideBar,
-            playhead: { barIndex: frame.barIndex, beat: frame.beatInBar },
-          });
+          if (hideBar !== lastHiddenBar) {
+            lastHiddenBar = hideBar;
+            setSvgLookAheadBar(tapStaffContainer, hideBar);
+          }
+          updateSvgPlayhead(tapStaffContainer, tapPhrase, tapLayout, frame.barIndex, frame.beatInBar);
         }
       },
       onComplete: () => {
@@ -306,7 +372,6 @@ export function initSightReadingApp() {
     barTapProgress.style.width = '100%';
     lblTapPhase.textContent = '判定完了！';
 
-    // Fill misses for unjudged targets
     tapTargets.forEach((t) => {
       if (!tapJudgments[t.eventId]) {
         tapJudgments[t.eventId] = { grade: 'miss', badge: '×', diffMs: null };
@@ -343,20 +408,22 @@ export function initSightReadingApp() {
     renderTapStaff({ showJudgments: false });
   }
 
-  function handleUserTapInput() {
+  function handleUserTapInput(eventTimeStampMs) {
     if (tapStatus !== 'running' || !tapTransport) return;
+    const tapSec = tapTransport.getElapsedPhraseSec(eventTimeStampMs);
     audio.playTapClick();
     btnTapPad.classList.add('pressed');
-    setTimeout(() => btnTapPad.classList.remove('pressed'), 90);
+    setTimeout(() => btnTapPad.classList.remove('pressed'), 80);
 
-    const tapSec = tapTransport.getElapsedPhraseSec();
     const result = judgeTap(tapSec, tapTargets, tapJudgments, state.settings.latencyOffsetMs);
     if (result.matched && result.eventId) {
-      tapJudgments[result.eventId] = {
+      const entry = {
         grade: result.grade,
         badge: result.badge,
         diffMs: result.diffMs,
       };
+      tapJudgments[result.eventId] = entry;
+      appendSvgJudgment(tapStaffContainer, tapLayout, result.eventId, entry);
     } else {
       tapExtraCount += 1;
     }
@@ -372,20 +439,26 @@ export function initSightReadingApp() {
     const synced = clonePhraseWithTempo(tapPhrase, state.settings.tapTempo);
     synced.feel = state.settings.tapFeel;
 
+    renderTapStaff({ showJudgments: prevMode === 'done' });
+    let prevEvId = null;
+
     audio.playPhrasePreview(synced, {
       withBacking: true,
       tempoScale: 1,
       onNoteActive: (evId, ph) => {
-        renderTapStaff({
-          showJudgments: prevMode === 'done',
-          activeEventId: evId,
-          playhead: ph,
-        });
+        setSvgActiveNote(tapStaffContainer, prevEvId, evId);
+        prevEvId = evId;
+        if (ph) {
+          updateSvgPlayhead(tapStaffContainer, synced, tapLayout, ph.barIndex, ph.beat);
+        } else {
+          updateSvgPlayhead(tapStaffContainer, synced, tapLayout, null, 0);
+        }
       },
       onComplete: () => {
+        setSvgActiveNote(tapStaffContainer, prevEvId, null);
+        updateSvgPlayhead(tapStaffContainer, synced, tapLayout, null, 0);
         lblTapPhase.textContent = prevMode === 'done' ? '判定完了！' : '待機中';
         setTapUiMode(prevMode === 'done' ? 'done' : 'idle');
-        renderTapStaff({ showJudgments: prevMode === 'done' });
       },
     });
   }
@@ -409,13 +482,15 @@ export function initSightReadingApp() {
 
   function renderFlashStaff() {
     if (!flashPhrase) return;
-    flashStaffContainer.innerHTML = renderPhraseSvg(flashPhrase, {
+    const renderOpts = {
       showChords: state.settings.showChords,
       showAnswers: flashState === 'revealed',
       hiddenAll: flashState === 'hidden',
       activeEventId: flashActiveEventId,
-      playhead: flashPlayhead,
-    });
+      playhead: null,
+    };
+    flashLayout = getStaffLayout(flashPhrase, renderOpts);
+    flashStaffContainer.innerHTML = renderPhraseSvg(flashPhrase, renderOpts);
   }
 
   function updateFlashSessionHeader() {
@@ -476,7 +551,6 @@ export function initSightReadingApp() {
   function loadNextFlashQuestion({ useReviewQueue = false } = {}) {
     stopAllTimersAndAudio();
     flashActiveEventId = null;
-    flashPlayhead = null;
 
     if (useReviewQueue && state.stats.reviewQueue.length > 0) {
       flashReviewMode = true;
@@ -512,18 +586,24 @@ export function initSightReadingApp() {
       flashTimerId = null;
     }
     setFlashUiState('revealed');
+    let prevEvId = null;
     audio.playPhrasePreview(flashPhrase, {
       withBacking: true,
       tempoScale,
       onNoteActive: (evId, ph) => {
+        setSvgActiveNote(flashStaffContainer, prevEvId, evId);
+        prevEvId = evId;
         flashActiveEventId = evId;
-        flashPlayhead = ph;
-        renderFlashStaff();
+        if (ph) {
+          updateSvgPlayhead(flashStaffContainer, flashPhrase, flashLayout, ph.barIndex, ph.beat);
+        } else {
+          updateSvgPlayhead(flashStaffContainer, flashPhrase, flashLayout, null, 0);
+        }
       },
       onComplete: () => {
+        setSvgActiveNote(flashStaffContainer, prevEvId, null);
         flashActiveEventId = null;
-        flashPlayhead = null;
-        renderFlashStaff();
+        updateSvgPlayhead(flashStaffContainer, flashPhrase, flashLayout, null, 0);
       },
     });
   }
@@ -568,8 +648,13 @@ export function initSightReadingApp() {
   }
 
   // =========================================================
-  // STATS & SETTINGS MODAL
+  // STATS, SETTINGS & LATENCY CALIBRATION MODAL
   // =========================================================
+
+  function updateLatencyUi() {
+    rngLatencyOffset.value = String(state.settings.latencyOffsetMs);
+    lblLatencyOffset.textContent = `${state.settings.latencyOffsetMs > 0 ? '+' : ''}${state.settings.latencyOffsetMs} ms`;
+  }
 
   function renderStatsModal() {
     const st = state.stats;
@@ -594,8 +679,48 @@ export function initSightReadingApp() {
         .join('');
     }
 
-    rngLatencyOffset.value = String(state.settings.latencyOffsetMs);
-    lblLatencyOffset.textContent = `${state.settings.latencyOffsetMs > 0 ? '+' : ''}${state.settings.latencyOffsetMs} ms`;
+    updateLatencyUi();
+  }
+
+  function finishCalibration() {
+    if (calibOffsets.length > 0) {
+      const sorted = calibOffsets.slice().sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      const median =
+        sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+      const clamped = Math.max(-150, Math.min(150, Math.round(median / 5) * 5));
+      state.settings.latencyOffsetMs = clamped;
+      saveAppState(state);
+      updateLatencyUi();
+      lblCalibStatus.textContent = `計測完了！補正を ${clamped > 0 ? '+' : ''}${clamped} ms に設定しました`;
+    } else {
+      lblCalibStatus.textContent = '有効なタップが不足しました（3拍目以降をタップ）';
+    }
+    calibSession = null;
+    setTimeout(() => {
+      if (!calibSession && calibPanel) calibPanel.classList.add('hidden');
+    }, 1800);
+  }
+
+  function startCalibration() {
+    stopAllTimersAndAudio();
+    calibOffsets = [];
+    calibSeenBeats = new Set();
+    calibPanel.classList.remove('hidden');
+    lblCalibStatus.textContent = 'クリックに合わせて8回タップ！（最初の2拍は慣らし）';
+
+    calibSession = audio.startCalibrationMetronome({
+      beats: 8,
+      bpm: 100,
+      onBeat: (beatNum, total) => {
+        if (calibSession) {
+          lblCalibStatus.textContent = `拍 ${beatNum} / ${total}（計測済み: ${calibOffsets.length}回）`;
+        }
+      },
+      onComplete: () => {
+        finishCalibration();
+      },
+    });
   }
 
   function switchTab(tabName) {
@@ -632,7 +757,6 @@ export function initSightReadingApp() {
   tabBtnTap.addEventListener('click', () => switchTab('tap'));
   tabBtnFlash.addEventListener('click', () => switchTab('flash'));
 
-  // Tap settings
   document.querySelectorAll('[data-tap-level]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.settings.tapLevel = Number(btn.dataset.tapLevel);
@@ -687,6 +811,15 @@ export function initSightReadingApp() {
     renderFlashStaff();
   });
 
+  if (btnToggleTapSound) {
+    btnToggleTapSound.addEventListener('click', () => {
+      state.settings.tapSoundEnabled = state.settings.tapSoundEnabled === false;
+      audio.setTapSoundEnabled(state.settings.tapSoundEnabled);
+      saveAppState(state);
+      syncTapSettingsUi();
+    });
+  }
+
   btnTapStart.addEventListener('click', startSwingTapRun);
   btnTapNew.addEventListener('click', createNewTapPhrase);
   btnTapListen.addEventListener('click', previewTapPhrase);
@@ -710,7 +843,7 @@ export function initSightReadingApp() {
 
   btnTapPad.addEventListener('pointerdown', (e) => {
     e.preventDefault();
-    handleUserTapInput();
+    handleUserTapInput(e.timeStamp);
   });
 
   btnResultListen.addEventListener('click', previewTapPhrase);
@@ -785,7 +918,6 @@ export function initSightReadingApp() {
   btnFlashAudioStop.addEventListener('click', () => {
     audio.stopAll();
     flashActiveEventId = null;
-    flashPlayhead = null;
     renderFlashStaff();
   });
 
@@ -809,17 +941,44 @@ export function initSightReadingApp() {
     loadNextFlashQuestion({ useReviewQueue: true });
   });
 
-  // Modal listeners
+  // Modal & Calibration listeners
   btnOpenStats.addEventListener('click', () => {
     renderStatsModal();
     modalStats.classList.remove('hidden');
   });
-  btnCloseStats.addEventListener('click', () => modalStats.classList.add('hidden'));
+  btnCloseStats.addEventListener('click', () => {
+    stopCalibration();
+    modalStats.classList.add('hidden');
+  });
   modalStats.addEventListener('click', (e) => {
-    if (e.target === modalStats) modalStats.classList.add('hidden');
+    if (e.target === modalStats) {
+      stopCalibration();
+      modalStats.classList.add('hidden');
+    }
   });
 
+  if (btnCalibStart) {
+    btnCalibStart.addEventListener('click', startCalibration);
+  }
+  if (btnCalibStop) {
+    btnCalibStop.addEventListener('click', stopCalibration);
+  }
+  if (btnCalibTap) {
+    btnCalibTap.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (!calibSession) return;
+      audio.playTapClick();
+      const res = calibSession.getBeatOffsetMs(e.timeStamp);
+      if (res.beatIndex >= 2 && Math.abs(res.offsetMs) <= 180 && !calibSeenBeats.has(res.beatIndex)) {
+        calibSeenBeats.add(res.beatIndex);
+        calibOffsets.push(res.offsetMs);
+        lblCalibStatus.textContent = `拍 ${res.beatIndex + 1} / 8 (${res.offsetMs > 0 ? '+' : ''}${res.offsetMs}ms)`;
+      }
+    });
+  }
+
   btnPracticeWeakKey.addEventListener('click', () => {
+    stopCalibration();
     state.settings.flashKeySelection = 'weak';
     saveAppState(state);
     modalStats.classList.add('hidden');
@@ -830,7 +989,7 @@ export function initSightReadingApp() {
 
   rngLatencyOffset.addEventListener('input', () => {
     state.settings.latencyOffsetMs = Number(rngLatencyOffset.value);
-    lblLatencyOffset.textContent = `${state.settings.latencyOffsetMs > 0 ? '+' : ''}${state.settings.latencyOffsetMs} ms`;
+    updateLatencyUi();
     saveAppState(state);
   });
 
@@ -852,9 +1011,10 @@ export function initSightReadingApp() {
       return;
     }
     if (e.code === 'Space') {
+      if (e.repeat) return;
       if (state.settings.activeTab === 'tap' && tapStatus === 'running') {
         e.preventDefault();
-        handleUserTapInput();
+        handleUserTapInput(e.timeStamp);
       } else if (state.settings.activeTab === 'flash' && (flashState === 'viewing' || flashState === 'hidden')) {
         e.preventDefault();
         revealAndPlayFlashAnswer(1);
@@ -870,7 +1030,7 @@ export function initSightReadingApp() {
     }
   });
 
-  // Initialize UI
+  // Initialize UI & PWA
   function setupPwaFeatures() {
     let deferredInstallPrompt = null;
 

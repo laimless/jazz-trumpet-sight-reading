@@ -1,4 +1,4 @@
-// Custom SVG Treble-Clef Music Notation Renderer (Bb staff + Concert chords).
+// Custom SVG Treble-Clef Music Notation Renderer with continuous beat-grid playhead & incremental DOM helpers.
 
 import {
   FLAT_KEYSIG_ORDER,
@@ -7,9 +7,18 @@ import {
   getKeyDef,
   getKeySignatureAccidentalMap,
 } from './theory.js';
+import { DEFAULT_SWING_RATIO } from './grading.js';
 
 export const SVG_LINE_GAP = 10;
 export const SVG_STEP_Y = 5;
+
+export const JUDGMENT_BADGE_COLORS = {
+  perfect: '#15803D',
+  good: '#0369A1',
+  early: '#D97706',
+  late: '#B45309',
+  miss: '#DC2626',
+};
 
 export function escapeSvgText(str) {
   return String(str)
@@ -24,7 +33,6 @@ export function diatonicPosToY(diatonicPos, middleLineY) {
 }
 
 export function renderTrebleClefSvg(x, middleLineY, inkColor) {
-  // Crisp stylized G-clef scaled cleanly to 4-space staff (height ~72px, centered around G4 = middleLineY + 10).
   const gLineY = middleLineY + SVG_LINE_GAP;
   const scale = 0.85;
   const tx = x;
@@ -37,7 +45,6 @@ export function renderTrebleClefSvg(x, middleLineY, inkColor) {
 }
 
 export function renderAccidentalSvg(accType, x, y, inkColor, scale = 1) {
-  // accType: 1 (sharp), -1 (flat), 0 (natural)
   if (accType === 1) {
     return `<g transform="translate(${x.toFixed(1)}, ${y.toFixed(1)}) scale(${scale})" stroke="${inkColor}" stroke-linecap="round">
       <line x1="-2.5" y1="-9" x2="-2.5" y2="9" stroke-width="1.5"/>
@@ -62,16 +69,13 @@ export function renderAccidentalSvg(accType, x, y, inkColor, scale = 1) {
 
 export function renderRestSvg(duration, x, middleLineY, inkColor) {
   if (duration >= 1.99) {
-    // Half rest sits on middle line (B4)
     return `<rect x="${(x - 6).toFixed(1)}" y="${(middleLineY - 5).toFixed(1)}" width="12" height="5" fill="${inkColor}" rx="0.8"/>`;
   }
   if (duration >= 0.99) {
-    // Quarter rest stylized path around middle line
     const y = middleLineY;
     return `<path d="M ${(x - 2).toFixed(1)} ${(y - 13).toFixed(1)} L ${(x + 4).toFixed(1)} ${(y - 6).toFixed(1)} L ${(x - 3).toFixed(1)} ${(y + 1).toFixed(1)} L ${(x + 4).toFixed(1)} ${(y + 7).toFixed(1)} C ${(x - 2).toFixed(1)} ${(y + 9).toFixed(1)} ${(x - 4).toFixed(1)} ${(y + 13).toFixed(1)} ${(x + 1).toFixed(1)} ${(y + 15).toFixed(1)}"
       fill="none" stroke="${inkColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>`;
   }
-  // Eighth rest
   const y = middleLineY;
   return `<g stroke="${inkColor}" fill="${inkColor}" stroke-linecap="round">
     <circle cx="${(x - 2.5).toFixed(1)}" cy="${(y - 3).toFixed(1)}" r="2.5"/>
@@ -100,7 +104,6 @@ export function resolveBeamAndTripletGroups(events) {
   const tripletGroups = [];
   const beamedIds = new Set();
 
-  // Triplets first (grouped by tripletGroupId)
   const trMap = new Map();
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
@@ -117,7 +120,6 @@ export function resolveBeamAndTripletGroups(events) {
     }
   });
 
-  // Consecutive eighth notes within half-bar boundaries ([0,2) and [2,4))
   const halves = [[0, 2], [2, 4]];
   halves.forEach(([startB, endB]) => {
     let run = [];
@@ -153,10 +155,148 @@ export function renderCurvedTieSvg(x1, x2, y, stemUp, color) {
     fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"/>`;
 }
 
+export function elapsedBeatToVisualBeat(bar, elapsedBeat, feel = 'swing', swingRatio = DEFAULT_SWING_RATIO) {
+  const clamped = Math.max(0, Math.min(4, elapsedBeat));
+  if (feel !== 'swing') return clamped;
+  if (clamped >= 4) return 4;
+
+  const whole = Math.floor(clamped);
+  const frac = clamped - whole;
+
+  const hasTripletInBeat =
+    bar &&
+    Array.isArray(bar.events) &&
+    bar.events.some((ev) => ev.isTriplet && ev.beat >= whole - 0.01 && ev.beat < whole + 0.99);
+
+  if (hasTripletInBeat) return clamped;
+
+  const visualFrac =
+    frac <= swingRatio
+      ? (frac / swingRatio) * 0.5
+      : 0.5 + ((frac - swingRatio) / (1 - swingRatio)) * 0.5;
+
+  return whole + visualFrac;
+}
+
+export function getStaffLayout(phrase, options = {}) {
+  const {
+    showChords = true,
+    showAnswers = false,
+    showJudgmentSpace = false,
+    judgments = null,
+  } = options;
+
+  const keyDef = getKeyDef(phrase.keyId);
+  const bars = phrase.bars || [];
+  const totalBars = bars.length;
+  const barsPerSystem = totalBars === 1 ? 1 : 2;
+  const systemCount = Math.ceil(totalBars / barsPerSystem);
+
+  const svgWidth = totalBars === 1 ? 380 : 660;
+  const topPad = showChords ? 40 : 24;
+  const bottomPad = showAnswers ? 72 : showJudgmentSpace || judgments ? 46 : 30;
+  const systemHeight = 76 + topPad + bottomPad;
+  const svgHeight = systemCount * systemHeight;
+
+  const sigCount = keyDef.sharps > 0 ? keyDef.sharps : keyDef.flats;
+  const keySigWidth = sigCount * 11;
+
+  const systems = [];
+  const barsByIndex = {};
+  const eventPositions = {};
+
+  for (let sysIdx = 0; sysIdx < systemCount; sysIdx += 1) {
+    const sysTop = sysIdx * systemHeight;
+    const middleLineY = sysTop + topPad + 28;
+    const staffLeft = 14;
+    const staffRight = svgWidth - 14;
+
+    let cursorX = staffLeft + 34 + keySigWidth + 6;
+    cursorX += sysIdx === 0 ? 20 : 8;
+
+    const barsInSys = bars.slice(sysIdx * barsPerSystem, (sysIdx + 1) * barsPerSystem);
+    const systemStartX = cursorX + 18;
+    const systemEndX = staffRight - 14;
+    const beatPx = (systemEndX - systemStartX) / (barsInSys.length * 4);
+
+    const sysBars = [];
+    for (let bi = 0; bi < barsInSys.length; bi += 1) {
+      const bar = barsInSys[bi];
+      const barBeatOffset = bi * 4;
+      const barLeft = bi === 0 ? cursorX : systemStartX + 4 * beatPx - 13;
+      const barRight =
+        bi < barsInSys.length - 1 ? systemStartX + 4 * beatPx - 13 : staffRight;
+
+      const info = {
+        barIndex: bar.barIndex,
+        systemIndex: sysIdx,
+        bi,
+        middleLineY,
+        systemStartX,
+        beatPx,
+        barBeatOffset,
+        barLeft,
+        barRight,
+      };
+      sysBars.push(info);
+      barsByIndex[bar.barIndex] = info;
+
+      bar.events.forEach((ev) => {
+        const x = systemStartX + (barBeatOffset + ev.beat) * beatPx;
+        const y = ev.note ? diatonicPosToY(ev.note.diatonicPos, middleLineY) : middleLineY;
+        eventPositions[ev.id] = {
+          x,
+          y,
+          badgeY: middleLineY + 42,
+          middleLineY,
+        };
+      });
+    }
+
+    systems.push({
+      sysIdx,
+      middleLineY,
+      staffLeft,
+      staffRight,
+      cursorX,
+      systemStartX,
+      beatPx,
+      bars: sysBars,
+    });
+  }
+
+  return {
+    svgWidth,
+    svgHeight,
+    systemHeight,
+    topPad,
+    bottomPad,
+    keyDef,
+    systems,
+    barsByIndex,
+    eventPositions,
+  };
+}
+
+export function computePlayheadCoords(phrase, layout, barIndex, rawBeat) {
+  const barInfo = layout && layout.barsByIndex ? layout.barsByIndex[barIndex] : null;
+  if (!barInfo) return null;
+  const bar = phrase.bars[barIndex];
+  const vBeat = elapsedBeatToVisualBeat(bar, rawBeat, phrase.feel);
+  const x = barInfo.systemStartX + (barInfo.barBeatOffset + vBeat) * barInfo.beatPx;
+  return {
+    systemIndex: barInfo.systemIndex,
+    x,
+    y1: barInfo.middleLineY - 28,
+    y2: barInfo.middleLineY + 28,
+  };
+}
+
 export function renderPhraseSvg(phrase, options = {}) {
   const {
     showChords = true,
     showAnswers = false,
+    showJudgmentSpace = false,
     hiddenAll = false,
     hiddenBarIndex = null,
     activeEventId = null,
@@ -170,28 +310,16 @@ export function renderPhraseSvg(phrase, options = {}) {
   const activeColor = '#D97706';
   const chordColor = '#B45309';
 
-  const keyDef = getKeyDef(phrase.keyId);
+  const layout = getStaffLayout(phrase, { showChords, showAnswers, showJudgmentSpace, judgments });
+  const { svgWidth, svgHeight, keyDef, systems } = layout;
   const bars = phrase.bars || [];
   const totalBars = bars.length;
-  const barsPerSystem = totalBars === 1 ? 1 : 2;
-  const systemCount = Math.ceil(totalBars / barsPerSystem);
-
-  const svgWidth = totalBars === 1 ? 360 : 620;
-  const topPad = showChords ? 40 : 24;
-  const bottomPad = showAnswers ? 72 : judgments ? 46 : 30;
-  const systemHeight = 76 + topPad + bottomPad;
-  const svgHeight = systemCount * systemHeight;
-
-  const sigCount = keyDef.sharps > 0 ? keyDef.sharps : keyDef.flats;
-  const keySigWidth = sigCount * 11;
 
   let bodySvg = '';
 
-  for (let sysIdx = 0; sysIdx < systemCount; sysIdx += 1) {
-    const sysTop = sysIdx * systemHeight;
-    const middleLineY = sysTop + topPad + 28;
-    const staffLeft = 14;
-    const staffRight = svgWidth - 14;
+  for (let sIdx = 0; sIdx < systems.length; sIdx += 1) {
+    const sys = systems[sIdx];
+    const { middleLineY, staffLeft, staffRight } = sys;
 
     // 5 staff lines
     for (let ln = -2; ln <= 2; ln += 1) {
@@ -199,56 +327,43 @@ export function renderPhraseSvg(phrase, options = {}) {
       bodySvg += `<line x1="${staffLeft}" y1="${ly}" x2="${staffRight}" y2="${ly}" stroke="${staffLineColor}" stroke-width="1.2"/>`;
     }
 
-    // Left barline
+    // Left barline & treble clef
     bodySvg += `<line x1="${staffLeft}" y1="${middleLineY - 20}" x2="${staffLeft}" y2="${middleLineY + 20}" stroke="${inkColor}" stroke-width="1.6"/>`;
-
-    // Treble Clef
     bodySvg += renderTrebleClefSvg(staffLeft + 4, middleLineY, inkColor);
 
-    // Key Signature (written key for Bb trumpet)
-    let cursorX = staffLeft + 34;
+    // Written key signature
+    const keySigStartX = staffLeft + 34;
     if (keyDef.sharps > 0) {
       for (let s = 0; s < keyDef.sharps && s < SHARP_KEYSIG_ORDER.length; s += 1) {
         const symY = diatonicPosToY(SHARP_KEYSIG_ORDER[s].diatonicPos, middleLineY);
-        bodySvg += renderAccidentalSvg(1, cursorX + s * 11, symY, inkColor, 0.88);
+        bodySvg += renderAccidentalSvg(1, keySigStartX + s * 11, symY, inkColor, 0.88);
       }
     } else if (keyDef.flats > 0) {
       for (let f = 0; f < keyDef.flats && f < FLAT_KEYSIG_ORDER.length; f += 1) {
         const symY = diatonicPosToY(FLAT_KEYSIG_ORDER[f].diatonicPos, middleLineY);
-        bodySvg += renderAccidentalSvg(-1, cursorX + f * 11, symY, inkColor, 0.88);
+        bodySvg += renderAccidentalSvg(-1, keySigStartX + f * 11, symY, inkColor, 0.88);
       }
     }
-    cursorX += keySigWidth + 6;
 
-    // Time Signature 4/4 on first system
-    if (sysIdx === 0) {
-      bodySvg += `<text x="${(cursorX + 6).toFixed(1)}" y="${(middleLineY - 2).toFixed(1)}" font-family="Georgia, serif" font-weight="700" font-size="18" fill="${inkColor}" text-anchor="middle">4</text>`;
-      bodySvg += `<text x="${(cursorX + 6).toFixed(1)}" y="${(middleLineY + 18).toFixed(1)}" font-family="Georgia, serif" font-weight="700" font-size="18" fill="${inkColor}" text-anchor="middle">4</text>`;
-      cursorX += 20;
-    } else {
-      cursorX += 8;
+    // 4/4 Time Signature on system 0
+    if (sIdx === 0) {
+      const timeSigX = sys.cursorX - 14;
+      bodySvg += `<text x="${timeSigX.toFixed(1)}" y="${(middleLineY - 2).toFixed(1)}" font-family="Georgia, serif" font-weight="700" font-size="18" fill="${inkColor}" text-anchor="middle">4</text>`;
+      bodySvg += `<text x="${timeSigX.toFixed(1)}" y="${(middleLineY + 18).toFixed(1)}" font-family="Georgia, serif" font-weight="700" font-size="18" fill="${inkColor}" text-anchor="middle">4</text>`;
     }
-
-    const barsInSys = bars.slice(sysIdx * barsPerSystem, (sysIdx + 1) * barsPerSystem);
-    const contentWidth = staffRight - cursorX;
-    const barWidth = contentWidth / barsInSys.length;
 
     const eventCoords = new Map();
 
-    for (let bi = 0; bi < barsInSys.length; bi += 1) {
-      const bar = barsInSys[bi];
-      const barLeft = cursorX + bi * barWidth;
-      const barRight = barLeft + barWidth;
-      const innerLeft = barLeft + 18;
-      const innerWidth = barWidth - 30;
+    for (let bi = 0; bi < sys.bars.length; bi += 1) {
+      const barInfo = sys.bars[bi];
+      const bar = bars[barInfo.barIndex];
+      const { barLeft, barRight } = barInfo;
       const isFinalBarOfPhrase = bar.barIndex === totalBars - 1;
 
-      // Concert Chord Symbol above the bar
       if (showChords && bar.chord) {
         bodySvg += `<text x="${(barLeft + 10).toFixed(1)}" y="${(middleLineY - 34).toFixed(1)}" font-family="system-ui, -apple-system, sans-serif" font-weight="800" font-size="16" fill="${chordColor}">${escapeSvgText(bar.chord.symbol)}</text>`;
       }
 
-      // Barline at end of bar
       if (isFinalBarOfPhrase) {
         bodySvg += `<line x1="${(barRight - 5).toFixed(1)}" y1="${middleLineY - 20}" x2="${(barRight - 5).toFixed(1)}" y2="${middleLineY + 20}" stroke="${inkColor}" stroke-width="1.3"/>`;
         bodySvg += `<line x1="${barRight.toFixed(1)}" y1="${middleLineY - 20}" x2="${barRight.toFixed(1)}" y2="${middleLineY + 20}" stroke="${inkColor}" stroke-width="3.2"/>`;
@@ -256,22 +371,17 @@ export function renderPhraseSvg(phrase, options = {}) {
         bodySvg += `<line x1="${barRight.toFixed(1)}" y1="${middleLineY - 20}" x2="${barRight.toFixed(1)}" y2="${middleLineY + 20}" stroke="${inkColor}" stroke-width="1.5"/>`;
       }
 
-      // Track bar-scoped accidentals initialized from written key signature
       const keyAccMap = getKeySignatureAccidentalMap(keyDef);
       const barAccState = new Map();
-
       const { beamGroups, tripletGroups, beamedIds } = resolveBeamAndTripletGroups(bar.events);
 
-      // Compute coordinates for every event in bar
       for (let ei = 0; ei < bar.events.length; ei += 1) {
         const ev = bar.events[ei];
-        const x = innerLeft + (ev.beat / 4) * innerWidth;
-        const y = ev.note ? diatonicPosToY(ev.note.diatonicPos, middleLineY) : middleLineY;
+        const pos = layout.eventPositions[ev.id];
         const stemUp = ev.note ? ev.note.diatonicPos < 34 : true;
-        eventCoords.set(ev.id, { ev, x, y, stemUp, barLeft, barRight });
+        eventCoords.set(ev.id, { ev, x: pos.x, y: pos.y, stemUp, barLeft, barRight });
       }
 
-      // Adjust stem direction across beamed groups so beams are consistent
       beamGroups.forEach((group) => {
         let maxDist = -1;
         let groupStemUp = true;
@@ -289,7 +399,6 @@ export function renderPhraseSvg(phrase, options = {}) {
         });
       });
 
-      // Render noteheads, accidentals, rests, standalone stems/flags, dots, annotations
       for (let ei = 0; ei < bar.events.length; ei += 1) {
         const ev = bar.events[ei];
         const coord = eventCoords.get(ev.id);
@@ -305,39 +414,33 @@ export function renderPhraseSvg(phrase, options = {}) {
         const note = ev.note;
         if (!note) continue;
 
-        // Ledger lines
         bodySvg += renderLedgerLinesSvg(x, note.diatonicPos, middleLineY, inkColor);
 
-        // Bar-scoped accidental rendering (skip if tiedFromPrev)
         const pitchKey = `${note.letter}_${note.octave}`;
         const activeAcc = barAccState.has(pitchKey) ? barAccState.get(pitchKey) : keyAccMap[note.letter];
         if (!ev.tiedFromPrev && note.accidental !== activeAcc) {
-          bodySvg += renderAccidentalSvg(note.accidental, x - 14, y, noteColor, 0.92);
+          bodySvg += renderAccidentalSvg(note.accidental, x - 11, y, noteColor, 0.88);
           barAccState.set(pitchKey, note.accidental);
         }
 
-        // Notehead: hollow for half note (>= 1.99), filled otherwise
         const isHalf = ev.duration >= 1.99;
         if (isHalf) {
-          bodySvg += `<ellipse cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" rx="6.2" ry="4.4" transform="rotate(-18 ${x.toFixed(1)} ${y.toFixed(1)})" fill="#FAF7F0" stroke="${noteColor}" stroke-width="2.2"/>`;
+          bodySvg += `<ellipse data-note-event="${ev.id}" data-note-hollow="1" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" rx="6.2" ry="4.4" transform="rotate(-18 ${x.toFixed(1)} ${y.toFixed(1)})" fill="#FAF7F0" stroke="${noteColor}" stroke-width="2.2"/>`;
         } else {
-          bodySvg += `<ellipse cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" rx="6.2" ry="4.4" transform="rotate(-18 ${x.toFixed(1)} ${y.toFixed(1)})" fill="${noteColor}"/>`;
+          bodySvg += `<ellipse data-note-event="${ev.id}" data-note-hollow="0" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" rx="6.2" ry="4.4" transform="rotate(-18 ${x.toFixed(1)} ${y.toFixed(1)})" fill="${noteColor}"/>`;
         }
 
-        // Augmentation dot for dotted quarter (1.5)
         if (Math.abs(ev.duration - 1.5) < 0.01) {
           const isOnLine = note.diatonicPos % 2 === 0;
           const dotY = isOnLine ? y - 4.5 : y;
           bodySvg += `<circle cx="${(x + 11).toFixed(1)}" cy="${dotY.toFixed(1)}" r="2.1" fill="${noteColor}"/>`;
         }
 
-        // Stem (if not beamed, draw full stem + flag for lone eighth)
         if (!beamedIds.has(ev.id)) {
           const stemX = stemUp ? x + 5.4 : x - 5.4;
           const stemEndY = stemUp ? y - 30 : y + 30;
           bodySvg += `<line x1="${stemX.toFixed(1)}" y1="${y.toFixed(1)}" x2="${stemX.toFixed(1)}" y2="${stemEndY.toFixed(1)}" stroke="${noteColor}" stroke-width="1.7"/>`;
 
-          // Lone eighth flag
           if (Math.abs(ev.duration - 0.5) < 0.01) {
             if (stemUp) {
               bodySvg += `<path d="M ${stemX.toFixed(1)} ${stemEndY.toFixed(1)} Q ${(stemX + 8).toFixed(1)} ${(stemEndY + 7).toFixed(1)} ${(stemX + 5).toFixed(1)} ${(stemEndY + 17).toFixed(1)}" fill="none" stroke="${noteColor}" stroke-width="2.2" stroke-linecap="round"/>`;
@@ -347,22 +450,6 @@ export function renderPhraseSvg(phrase, options = {}) {
           }
         }
 
-        // Judgment badges (Swing Tap feedback)
-        const judgment = judgments ? (judgments instanceof Map ? judgments.get(ev.id) : judgments[ev.id]) : null;
-        if (judgment && !ev.tiedFromPrev) {
-          const badgeColors = {
-            perfect: '#15803D',
-            good: '#0369A1',
-            early: '#D97706',
-            late: '#B45309',
-            miss: '#DC2626',
-          };
-          const jColor = badgeColors[judgment.grade] || '#57534E';
-          const badgeY = middleLineY + 42;
-          bodySvg += `<text x="${x.toFixed(1)}" y="${badgeY.toFixed(1)}" font-family="system-ui, sans-serif" font-weight="800" font-size="13" fill="${jColor}" text-anchor="middle">${escapeSvgText(judgment.badge)}</text>`;
-        }
-
-        // Answer annotations (Flash Score revealed: Trumpet Solfege + Fingering + Concert Degree)
         if (showAnswers && !ev.tiedFromPrev) {
           const baseAnsY = middleLineY + 42;
           const deg = getConcertChordDegree(note.midi, bar.chord);
@@ -375,7 +462,6 @@ export function renderPhraseSvg(phrase, options = {}) {
         }
       }
 
-      // Render beamed groups & stems
       beamGroups.forEach((group) => {
         const coords = group.map((ev) => eventCoords.get(ev.id)).filter(Boolean);
         if (coords.length < 2) return;
@@ -387,7 +473,6 @@ export function renderPhraseSvg(phrase, options = {}) {
 
         let beamY1 = stemUp ? first.y - 30 : first.y + 30;
         let beamY2 = stemUp ? last.y - 30 : last.y + 30;
-        // Clamp slope so beam stays neat
         const maxSlope = 12;
         if (Math.abs(beamY2 - beamY1) > maxSlope) {
           const avg = (beamY1 + beamY2) / 2;
@@ -395,9 +480,9 @@ export function renderPhraseSvg(phrase, options = {}) {
           beamY2 = avg + (beamY2 > beamY1 ? maxSlope / 2 : -maxSlope / 2);
         }
 
-        // Ensure beam clears every notehead in the group
         coords.forEach((c) => {
-          const t = lastStemX === firstStemX ? 0 : ((stemUp ? c.x + 5.4 : c.x - 5.4) - firstStemX) / (lastStemX - firstStemX);
+          const sx = stemUp ? c.x + 5.4 : c.x - 5.4;
+          const t = lastStemX === firstStemX ? 0 : (sx - firstStemX) / (lastStemX - firstStemX);
           const curBeamY = beamY1 + t * (beamY2 - beamY1);
           const requiredClear = stemUp ? c.y - 22 : c.y + 22;
           if (stemUp && curBeamY > requiredClear) {
@@ -422,7 +507,6 @@ export function renderPhraseSvg(phrase, options = {}) {
         bodySvg += `<line x1="${firstStemX.toFixed(1)}" y1="${beamY1.toFixed(1)}" x2="${lastStemX.toFixed(1)}" y2="${beamY2.toFixed(1)}" stroke="${inkColor}" stroke-width="4.4" stroke-linecap="butt"/>`;
       });
 
-      // Triplet "3" brackets
       tripletGroups.forEach((group) => {
         const coords = group.map((ev) => eventCoords.get(ev.id)).filter(Boolean);
         if (coords.length < 2) return;
@@ -436,7 +520,6 @@ export function renderPhraseSvg(phrase, options = {}) {
         bodySvg += `<text x="${midX.toFixed(1)}" y="${(brY + (stemUp ? 3 : 5)).toFixed(1)}" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="12" fill="${inkColor}" text-anchor="middle">3</text>`;
       });
 
-      // Ties within bar and exiting bar
       for (let ei = 0; ei < bar.events.length; ei += 1) {
         const ev = bar.events[ei];
         if (!ev.tiedToNext) continue;
@@ -450,12 +533,10 @@ export function renderPhraseSvg(phrase, options = {}) {
             bodySvg += renderCurvedTieSvg(c1.x + 6, c2.x - 6, c1.y, c1.stemUp, inkColor);
           }
         } else {
-          // Tie exiting barline to right
           bodySvg += renderCurvedTieSvg(c1.x + 6, barRight - 3, c1.y, c1.stemUp, inkColor);
         }
       }
 
-      // Tie entering bar from previous bar
       if (bar.events.length > 0 && bar.events[0].tiedFromPrev) {
         const cFirst = eventCoords.get(bar.events[0].id);
         if (cFirst) {
@@ -463,23 +544,39 @@ export function renderPhraseSvg(phrase, options = {}) {
         }
       }
 
-      // Playhead line if playhead is inside this bar
-      if (playhead && playhead.barIndex === bar.barIndex) {
-        const clampedBeat = Math.max(0, Math.min(4, playhead.beat));
-        const px = innerLeft + (clampedBeat / 4) * innerWidth;
-        bodySvg += `<line x1="${px.toFixed(1)}" y1="${(middleLineY - 28).toFixed(1)}" x2="${px.toFixed(1)}" y2="${(middleLineY + 28).toFixed(1)}" stroke="#F59E0B" stroke-width="2.6" opacity="0.9"/>`;
-      }
-
-      // Look-Ahead Mode Curtain over currently playing bar
-      if (hiddenBarIndex !== null && hiddenBarIndex === bar.barIndex) {
-        bodySvg += `<rect x="${(barLeft + 2).toFixed(1)}" y="${(middleLineY - 28).toFixed(1)}" width="${(barWidth - 4).toFixed(1)}" height="56" rx="8" fill="#1E293B" opacity="0.93"/>`;
-        bodySvg += `<text x="${(barLeft + barWidth / 2).toFixed(1)}" y="${(middleLineY - 2).toFixed(1)}" font-family="system-ui, sans-serif" font-weight="700" font-size="13" fill="#F59E0B" text-anchor="middle">先読み中 ▶</text>`;
-        bodySvg += `<text x="${(barLeft + barWidth / 2).toFixed(1)}" y="${(middleLineY + 16).toFixed(1)}" font-family="system-ui, sans-serif" font-weight="600" font-size="11" fill="#E2E8F0" text-anchor="middle">次の小節を見よう</text>`;
-      }
+      // Pre-render Look-Ahead Curtain layer per bar for zero-thrash toggling
+      const isBarHidden = hiddenBarIndex !== null && hiddenBarIndex === bar.barIndex;
+      const curtainStyle = isBarHidden ? '' : ' style="display:none"';
+      const curtainW = barRight - barLeft - 4;
+      bodySvg += `<g data-curtain-bar="${bar.barIndex}"${curtainStyle}>`;
+      bodySvg += `<rect x="${(barLeft + 2).toFixed(1)}" y="${(middleLineY - 28).toFixed(1)}" width="${curtainW.toFixed(1)}" height="56" rx="8" fill="#1E293B" opacity="0.93"/>`;
+      bodySvg += `<text x="${(barLeft + (barRight - barLeft) / 2).toFixed(1)}" y="${(middleLineY - 2).toFixed(1)}" font-family="system-ui, sans-serif" font-weight="700" font-size="13" fill="#F59E0B" text-anchor="middle">先読み中 ▶</text>`;
+      bodySvg += `<text x="${(barLeft + (barRight - barLeft) / 2).toFixed(1)}" y="${(middleLineY + 16).toFixed(1)}" font-family="system-ui, sans-serif" font-weight="600" font-size="11" fill="#E2E8F0" text-anchor="middle">次の小節を見よう</text>`;
+      bodySvg += `</g>`;
     }
   }
 
-  // Full Hidden Overlay for Flash Score
+  // Persistent judgment badges layer
+  let judgmentItems = '';
+  if (judgments) {
+    const entries = judgments instanceof Map ? Array.from(judgments.entries()) : Object.entries(judgments);
+    entries.forEach(([evId, j]) => {
+      const pos = layout.eventPositions[evId];
+      if (!pos || !j) return;
+      const jColor = JUDGMENT_BADGE_COLORS[j.grade] || '#57534E';
+      judgmentItems += `<text data-judgment-event="${escapeSvgText(evId)}" x="${pos.x.toFixed(1)}" y="${pos.badgeY.toFixed(1)}" font-family="system-ui, sans-serif" font-weight="800" font-size="13" fill="${jColor}" text-anchor="middle">${escapeSvgText(j.badge)}</text>`;
+    });
+  }
+  bodySvg += `<g data-judgment-layer="true">${judgmentItems}</g>`;
+
+  // Persistent single playhead overlay line
+  const phCoords = playhead ? computePlayheadCoords(phrase, layout, playhead.barIndex, playhead.beat) : null;
+  if (phCoords) {
+    bodySvg += `<line data-playhead-line="true" x1="${phCoords.x.toFixed(1)}" y1="${phCoords.y1.toFixed(1)}" x2="${phCoords.x.toFixed(1)}" y2="${phCoords.y2.toFixed(1)}" stroke="#F59E0B" stroke-width="2.6" opacity="0.92"/>`;
+  } else {
+    bodySvg += `<line data-playhead-line="true" x1="0" y1="0" x2="0" y2="0" stroke="#F59E0B" stroke-width="2.6" opacity="0.92" style="display:none"/>`;
+  }
+
   if (hiddenAll) {
     bodySvg += `<rect x="0" y="0" width="${svgWidth}" height="${svgHeight}" rx="12" fill="#1E293B" opacity="0.97"/>`;
     bodySvg += `<text x="${svgWidth / 2}" y="${svgHeight / 2 - 8}" font-family="system-ui, sans-serif" font-weight="800" font-size="18" fill="#F59E0B" text-anchor="middle">譜面を記憶中…</text>`;
@@ -488,4 +585,83 @@ export function renderPhraseSvg(phrase, options = {}) {
 
   const cls = compact ? 'staff-svg staff-svg-compact' : 'staff-svg';
   return `<svg class="${cls}" viewBox="0 0 ${svgWidth} ${svgHeight}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Bフラットトランペット五線譜">${bodySvg}</svg>`;
+}
+
+// =========================================================================
+// Incremental DOM helpers (zero innerHTML during 60fps playback & tapping)
+// =========================================================================
+
+export function updateSvgPlayhead(containerEl, phrase, layout, barIndex, rawBeat) {
+  if (!containerEl) return;
+  const line = containerEl.querySelector('[data-playhead-line="true"]');
+  if (!line) return;
+
+  if (barIndex === null || barIndex === undefined || !layout) {
+    line.style.display = 'none';
+    return;
+  }
+
+  const coords = computePlayheadCoords(phrase, layout, barIndex, rawBeat);
+  if (!coords) {
+    line.style.display = 'none';
+    return;
+  }
+
+  const xStr = coords.x.toFixed(1);
+  line.setAttribute('x1', xStr);
+  line.setAttribute('x2', xStr);
+  line.setAttribute('y1', coords.y1.toFixed(1));
+  line.setAttribute('y2', coords.y2.toFixed(1));
+  line.style.display = '';
+}
+
+export function setSvgLookAheadBar(containerEl, hiddenBarIndex) {
+  if (!containerEl) return;
+  const curtains = containerEl.querySelectorAll('[data-curtain-bar]');
+  curtains.forEach((el) => {
+    const idx = Number(el.getAttribute('data-curtain-bar'));
+    el.style.display = hiddenBarIndex !== null && idx === hiddenBarIndex ? '' : 'none';
+  });
+}
+
+export function appendSvgJudgment(containerEl, layout, eventId, judgment) {
+  if (!containerEl || !layout || !eventId || !judgment) return;
+  const layer = containerEl.querySelector('[data-judgment-layer="true"]');
+  const pos = layout.eventPositions[eventId];
+  if (!layer || !pos) return;
+
+  const existing = layer.querySelector(`[data-judgment-event="${eventId}"]`);
+  const textEl =
+    existing || document.createElementNS('http://www.w3.org/2000/svg', 'text');
+
+  textEl.setAttribute('data-judgment-event', eventId);
+  textEl.setAttribute('x', pos.x.toFixed(1));
+  textEl.setAttribute('y', pos.badgeY.toFixed(1));
+  textEl.setAttribute('font-family', 'system-ui, sans-serif');
+  textEl.setAttribute('font-weight', '800');
+  textEl.setAttribute('font-size', '13');
+  textEl.setAttribute('fill', JUDGMENT_BADGE_COLORS[judgment.grade] || '#57534E');
+  textEl.setAttribute('text-anchor', 'middle');
+  textEl.textContent = judgment.badge;
+
+  if (!existing) {
+    layer.appendChild(textEl);
+  }
+}
+
+export function setSvgActiveNote(containerEl, prevEventId, nextEventId) {
+  if (!containerEl || prevEventId === nextEventId) return;
+  const paint = (id, active) => {
+    if (!id) return;
+    const el = containerEl.querySelector(`[data-note-event="${id}"]`);
+    if (!el) return;
+    const color = active ? '#D97706' : '#1C1917';
+    if (el.getAttribute('data-note-hollow') === '1') {
+      el.setAttribute('stroke', color);
+    } else {
+      el.setAttribute('fill', color);
+    }
+  };
+  paint(prevEventId, false);
+  paint(nextEventId, true);
 }

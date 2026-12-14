@@ -21,14 +21,14 @@
 - **復習機能**: `△ あと少し` / `× もう一度` にした譜面は復習キューに保存され、苦手キーの重点練習も可能です。
 
 ### 3. 共通機能
-- **🔊 音あり / 🔇 無音モード**: 電車内や夜間は完全無音で視覚＋タップ／脳内再生トレーニングが可能。
-- **タイミング遅延補正（-100ms 〜 +100ms）**: Bluetoothイヤホン等の遅延に合わせて調整可能（`📊 記録・設定` 内）。
+- **🔊 音あり / 🔇 無音モード / 🔊 タップ音**: 電車内や夜間は完全無音で視覚＋タップ／脳内再生トレーニングが可能。タップ音のみのON/OFFも切替できます。
+- **タイミング遅延補正（-150ms 〜 +150ms）＆ 自動計測**: `📊 記録・設定` 内の **「🎯 自動計測（8拍タップ）」** を使えば、お使いの端末・Bluetoothイヤホンに合わせて8拍タップするだけで遅延補正を自動計算します。
 - **PCキーボード操作**: `Space`（タップ / 答え表示）、`Escape`（停止）、`R`（お手本再再生）。
 
 ## 使い方
 
-### そのまま使う（ビルド済み1ファイルHTML）
-1. ルートフォルダの [`index.html`](./index.html) をPCまたはスマホのブラウザで開くだけです（外部CDNやインターネット接続は不要です）。
+### GitHub Pages / ローカルサーバーで使う（ネイティブ ES モジュール構成）
+1. GitHub Pages（推奨）またはローカルHTTPサーバーから [`index.html`](./index.html) を開きます（`src/modules/*.js` と `src/styles/app.css` を直接読み込む構成のため、`file://` 直開きではブラウザのCORS制限によりモジュールが読み込めません）。
 
 ### GitHub Pages で公開してスマホでオフラインアプリとして使う手順
 
@@ -64,20 +64,20 @@ GitHubで新しいリポジトリ（Public 推奨：無料プランでも GitHub
 ※ iPhone の Web Audio API は**本体側面の消音（マナー）スイッチが ON だと音が出ない**ため、音を鳴らす際は消音解除し、電車内などではアプリ右上の **🔇 無音モード** をご利用ください。
 
 ### 自動公開コマンド（次回からの更新）
-`.gh-pages.json` とグローバルスキル `github-pages-publish` を連携済みです。Googleドライブ内に `.git` を作らず、ビルド・全テスト・GitHub Pages への反映を1コマンドで実行できます。
+`.gh-pages.json` とグローバルスキル `github-pages-publish` を連携済みです。Googleドライブ内に `.git` を作らず、全テスト・GitHub Pages への反映を1コマンドで実行できます。
 
 ```powershell
 # 変更内容の確認のみ（push しない）
 node scripts/publish.mjs --dry-run
 
-# ビルド・全テスト・コミット・GitHub Pages へ自動公開
+# 全テスト・コミット・GitHub Pages へ自動公開
 node scripts/publish.mjs
 
 # コミットメッセージを指定して公開
 node scripts/publish.mjs --message "Update sight-reading patterns"
 ```
 
-### 開発・テスト・再ビルド
+### 開発・テスト
 Node.js v18+（確認環境: v22.17.0）で外部パッケージのインストール不要で動作します。
 
 ```powershell
@@ -86,15 +86,12 @@ node --test tests/theory.test.mjs tests/patterns.test.mjs tests/grading.test.mjs
 
 # アイコンPNGを再生成
 node scripts/generate-icons.mjs
-
-# src/ から 1ファイル index.html を再ビルド
-node scripts/build.mjs
 ```
 
 ## ディレクトリ構成
-- `index.html` : ビルド済みの単一ファイルWebアプリ（配布・実行用）
+- `index.html` : アプリ本体HTML（`src/styles/app.css` と `src/modules/app.js` をネイティブESモジュールとして読み込み）
 - `manifest.json`, `sw.js`, `.nojekyll`, `icons/` : GitHub Pages 公開・PWAオフライン動作一式
-- `src/template.html`, `src/styles/app.css` : HTMLテンプレート・スタイル
+- `src/styles/app.css` : スタイルシート
 - `src/modules/` : 音楽理論(`theory.js`)、パターン生成(`patterns.js`)、判定(`grading.js`)、SVG楽譜描画(`staffSvg.js`)、Web Audio音源(`audio.js`)、保存(`storage.js`)、UI制御(`app.js`)
-- `scripts/build.mjs`, `scripts/generate-icons.mjs` : 1ファイルHTML生成・PNGアイコン生成スクリプト
+- `scripts/publish.mjs`, `scripts/generate-icons.mjs` : 自動公開ラッパー・PNGアイコン生成スクリプト
 - `tests/` : 単体テスト群

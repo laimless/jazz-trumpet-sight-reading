@@ -10,19 +10,16 @@ import {
 } from '../src/modules/grading.js';
 
 test('Swing timing shifts eighth off-beats to 0.64 while keeping on-beats and triplets exact', () => {
-  // At 120 BPM, 1 beat = 0.5s
   assert.equal(beatToSeconds(0, 0, 120, 'swing'), 0);
   assert.equal(beatToSeconds(0, 1, 120, 'swing'), 0.5);
   assert.ok(Math.abs(beatToSeconds(0, 0.5, 120, 'swing') - 0.5 * DEFAULT_SWING_RATIO) < 1e-6);
-  // Straight feel keeps 0.5 at 0.25s
   assert.ok(Math.abs(beatToSeconds(0, 0.5, 120, 'straight') - 0.25) < 1e-6);
-  // Triplet stays exact 1/3 beat
   assert.ok(Math.abs(beatToSeconds(0, 1 / 3, 120, 'swing') - 0.5 / 3) < 1e-6);
 });
 
 test('extractTargetOnsets excludes rests and tied continuations and combines tied duration', () => {
   const mockPhrase = {
-    tempo: 120, // 0.5s per beat
+    tempo: 120,
     feel: 'straight',
     bars: [
       {
@@ -49,7 +46,6 @@ test('extractTargetOnsets excludes rests and tied continuations and combines tie
     targets.map((t) => t.eventId),
     ['b0_e1', 'b0_e2', 'b1_e1'],
   );
-  // b0_e2 (0.5 beat) + tied b1_e0 (1.0 beat) = 1.5 beats = 0.75s at 120 BPM
   assert.ok(Math.abs(targets[1].durationSec - 0.75) < 1e-6);
 });
 
@@ -62,29 +58,24 @@ test('judgeTap grades Perfect, Good, Early, Late, Extra and applies latencyOffse
   ];
   const judged = {};
 
-  // Exact -> perfect
   const r0 = judgeTap(1.02, targets, judged, 0);
   assert.equal(r0.matched, true);
   assert.equal(r0.grade, 'perfect');
   judged[r0.eventId] = r0;
 
-  // +85ms -> good
   const r1 = judgeTap(2.085, targets, judged, 0);
   assert.equal(r1.grade, 'good');
   judged[r1.eventId] = r1;
 
-  // -140ms -> early
   const r2 = judgeTap(2.86, targets, judged, 0);
   assert.equal(r2.grade, 'early');
   judged[r2.eventId] = r2;
 
-  // With +60ms Bluetooth latency compensation, tapping at 4.08s reads as +20ms (perfect!)
   const r3 = judgeTap(4.08, targets, judged, 60);
   assert.equal(r3.grade, 'perfect');
   assert.equal(r3.diffMs, 20);
   judged[r3.eventId] = r3;
 
-  // Unmatched tap -> extra
   const rExtra = judgeTap(5.5, targets, judged, 0);
   assert.equal(rExtra.matched, false);
   assert.equal(rExtra.grade, 'extra');
@@ -96,4 +87,50 @@ test('judgeTap grades Perfect, Good, Early, Late, Extra and applies latencyOffse
   assert.equal(summary.counts.miss, 0);
   assert.equal(summary.counts.extra, 1);
   assert.ok(summary.accuracy > 70 && summary.accuracy <= 90);
+});
+
+test('judgeTap handles rapid consecutive swing eighths and triplets 1-to-1 without stealing neighbor slots', () => {
+  // Swing eighths at 160 BPM: beat=0.64 -> 0.24s, next beat=1.0 -> 0.375s (135ms apart!)
+  const secPerBeat160 = 60 / 160; // 0.375s
+  const swingTargets = [
+    { eventId: 's0', expectedSec: 0.64 * secPerBeat160 }, // 0.240s
+    { eventId: 's1', expectedSec: 1.0 * secPerBeat160 },  // 0.375s
+    { eventId: 's2', expectedSec: 1.64 * secPerBeat160 }, // 0.615s
+  ];
+  const swingJudged = {};
+
+  // Slightly late tap on s0 (+40ms = 0.280s) must still hit s0, not s1 (which is 95ms away)
+  const js0 = judgeTap(0.28, swingTargets, swingJudged, 0);
+  assert.equal(js0.eventId, 's0');
+  swingJudged[js0.eventId] = js0;
+
+  // Slightly early tap on s1 (-35ms = 0.340s) must hit s1
+  const js1 = judgeTap(0.34, swingTargets, swingJudged, 0);
+  assert.equal(js1.eventId, 's1');
+  swingJudged[js1.eventId] = js1;
+
+  const js2 = judgeTap(0.62, swingTargets, swingJudged, 0);
+  assert.equal(js2.eventId, 's2');
+
+  // Triplets at 140 BPM (~142.8ms apart)
+  const secPerBeat140 = 60 / 140;
+  const tripletTargets = [
+    { eventId: 't0', expectedSec: 0 },
+    { eventId: 't1', expectedSec: (1 / 3) * secPerBeat140 },
+    { eventId: 't2', expectedSec: (2 / 3) * secPerBeat140 },
+    { eventId: 't3', expectedSec: 1.0 * secPerBeat140 },
+  ];
+  const tripletJudged = {};
+  const taps = [
+    0.015,
+    (1 / 3) * secPerBeat140 + 0.025,
+    (2 / 3) * secPerBeat140 - 0.02,
+    1.0 * secPerBeat140 + 0.01,
+  ];
+  const matchedIds = taps.map((t) => {
+    const r = judgeTap(t, tripletTargets, tripletJudged, 0);
+    if (r.eventId) tripletJudged[r.eventId] = r;
+    return r.eventId;
+  });
+  assert.deepEqual(matchedIds, ['t0', 't1', 't2', 't3']);
 });
