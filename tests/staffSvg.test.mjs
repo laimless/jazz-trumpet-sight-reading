@@ -76,3 +76,87 @@ test('elapsedBeatToVisualBeat aligns swing off-beat 0.64 to visual 0.5 and keeps
   assert.ok(Math.abs(elapsedBeatToVisualBeat(tripletBar, 1 / 3, 'swing') - 1 / 3) < 1e-6);
   assert.ok(Math.abs(elapsedBeatToVisualBeat(tripletBar, 2 / 3, 'swing') - 2 / 3) < 1e-6);
 });
+
+test('Dynamic layout prevents overlap on extreme F#3 and C6 notes, supports 3/4, 16ths, and timing bars', () => {
+  const extremePhrase = {
+    id: 'test_extreme',
+    mode: 'tap',
+    level: 3,
+    keyId: 'concertBb',
+    tempo: 100,
+    feel: 'straight',
+    beatsPerBar: 3,
+    bars: [
+      {
+        barIndex: 0,
+        chord: { symbol: 'B♭Maj7' },
+        events: [
+          {
+            id: 'b0_e0',
+            beat: 0,
+            duration: 0.25,
+            isRest: false,
+            isTriplet: false,
+            tiedToNext: false,
+            tiedFromPrev: false,
+            note: { midi: 54, diatonicPos: 24, letter: 'F', accidental: 1, octave: 3, solfege: 'ファ♯', fingering: '1-2-3' },
+          },
+          {
+            id: 'b0_e1',
+            beat: 0.25,
+            duration: 0.25,
+            isRest: false,
+            isTriplet: false,
+            tiedToNext: false,
+            tiedFromPrev: false,
+            note: { midi: 84, diatonicPos: 42, letter: 'C', accidental: 0, octave: 6, solfege: 'ド', fingering: '0' },
+          },
+          {
+            id: 'b0_e2',
+            beat: 0.5,
+            duration: 2.5,
+            isRest: true,
+            isTriplet: false,
+            tiedToNext: false,
+            tiedFromPrev: false,
+            note: null,
+          },
+        ],
+      },
+    ],
+  };
+
+  const judgments = {
+    b0_e0: { grade: 'perfect', badge: '◎', diffMs: 12 },
+    b0_e1: { grade: 'early', badge: '早', diffMs: -115 },
+  };
+
+  const layout = getStaffLayout(extremePhrase, {
+    showChords: true,
+    showAnswers: true,
+    showTimingBars: true,
+    judgments,
+  });
+
+  const sys = layout.systems[0];
+  const lowPos = layout.eventPositions.b0_e0;
+  const highPos = layout.eventPositions.b0_e1;
+
+  // Chord label must stay clearly above C6 notehead
+  assert.ok(sys.chordY < highPos.y - 10, `chordY=${sys.chordY} collided with C6 y=${highPos.y}`);
+  // Judgment badge must stay below F#3 notehead, and answer solfege must stay below timing bar
+  assert.ok(lowPos.badgeY > lowPos.y + 12, `badgeY=${lowPos.badgeY} collided with F#3 y=${lowPos.y}`);
+  assert.ok(lowPos.ansY > lowPos.timingBarY + 10, `ansY=${lowPos.ansY} collided with timingBarY=${lowPos.timingBarY}`);
+
+  const svg = renderPhraseSvg(extremePhrase, {
+    showChords: true,
+    showAnswers: true,
+    showTimingBars: true,
+    judgments,
+    systemBadges: ['小節 1–1'],
+  });
+  assert.ok(!svg.includes('NaN'));
+  assert.ok(svg.includes('data-timing-bar="true"'));
+  assert.ok(svg.includes('>3</text>'));
+  assert.ok(svg.includes('小節 1–1'));
+});

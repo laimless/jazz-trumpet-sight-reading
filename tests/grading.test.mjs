@@ -5,6 +5,7 @@ import {
   DEFAULT_SWING_RATIO,
   beatToSeconds,
   extractTargetOnsets,
+  findNearestTargetInfo,
   findNearestTargetPitch,
   judgeTap,
   summarizeTapResults,
@@ -164,4 +165,36 @@ test('findNearestTargetPitch resolves matched event pitch, nearest fallback, and
   assert.equal(findNearestTargetPitch(phrase, targets, 0.25, null, 0), 60);
   // Empty phrase fallback returns Concert Bb3 (58)
   assert.equal(findNearestTargetPitch({ bars: [] }, [], 0.0, null, 0), 58);
+});
+
+test('3/4 meter timing, feature analytics, offsetBins, maxCombo, and findNearestTargetInfo work accurately', () => {
+  assert.equal(beatToSeconds(1, 0, 120, 'straight', DEFAULT_SWING_RATIO, 3), 1.5);
+
+  const targets = [
+    { eventId: 'e0', expectedSec: 0.0, durationSec: 0.5, rhythmTag: 'onbeat' },
+    { eventId: 'e1', expectedSec: 0.5, durationSec: 0.25, rhythmTag: 'offbeat' },
+    { eventId: 'e2', expectedSec: 1.0, durationSec: 1.0, rhythmTag: 'offbeat' },
+  ];
+  const judged = {
+    e0: { grade: 'perfect', diffMs: 10 },
+    e1: { grade: 'good', diffMs: 60 },
+    e2: { grade: 'miss', diffMs: null },
+  };
+  const summary = summarizeTapResults(targets, judged, 0);
+  assert.equal(summary.maxCombo, 2);
+  assert.equal(summary.byFeature.onbeat.perfect, 1);
+  assert.equal(summary.byFeature.offbeat.good, 1);
+  assert.equal(summary.byFeature.offbeat.miss, 1);
+  assert.equal(summary.offsetBins[3], 1); // 10ms in -20..+20
+  assert.equal(summary.offsetBins[5], 1); // 60ms in +50..+100
+
+  const info = findNearestTargetInfo(
+    { bars: [{ events: [{ id: 'e2', note: { concertMidi: 65 } }] }] },
+    targets,
+    1.0,
+    'e2',
+    0,
+  );
+  assert.equal(info.concertMidi, 65);
+  assert.equal(info.durationSec, 1.0);
 });

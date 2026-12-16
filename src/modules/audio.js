@@ -1,6 +1,7 @@
-// Web Audio API synthesizer, acoustic output clock sync, lookahead scheduler, and calibration metronome.
+// Web Audio API synthesizer, natural tap release, jazz trio backing, and endless transport.
 
 import { DEFAULT_SWING_RATIO, beatToSeconds } from './grading.js';
+import { buildWalkingBassBar } from './theory.js';
 
 export function midiToFreq(midi) {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -17,6 +18,7 @@ export function normalizeEventTimeStamp(eventTimeStampMs) {
 export function createAudioEngine() {
   let audioCtx = null;
   let masterGain = null;
+  let ambienceBus = null;
   let noiseBuffer = null;
   let silentMode = false;
   let tapSoundEnabled = true;
@@ -36,6 +38,25 @@ export function createAudioEngine() {
       masterGain = audioCtx.createGain();
       masterGain.gain.value = 0.85;
       masterGain.connect(audioCtx.destination);
+
+      // Subtle warm club room ambience (parallel delay + lowpass)
+      try {
+        const delay = audioCtx.createDelay(0.25);
+        delay.delayTime.value = 0.085;
+        const lp = audioCtx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.value = 1700;
+        const wet = audioCtx.createGain();
+        wet.gain.value = 0.14;
+        ambienceBus = audioCtx.createGain();
+        ambienceBus.gain.value = 1.0;
+        ambienceBus.connect(delay);
+        delay.connect(lp);
+        lp.connect(wet);
+        wet.connect(masterGain);
+      } catch (_e) {
+        ambienceBus = null;
+      }
     }
     if (audioCtx.state === 'suspended') {
       audioCtx.resume().catch(() => {});
@@ -43,7 +64,6 @@ export function createAudioEngine() {
     return audioCtx;
   }
 
-  // Maps an optional DOMHighResTimeStamp (performance.now epoch) to the exact acoustic output clock in AudioContext seconds.
   function getOutputClockTime(ctx, eventTimeStampMs = null) {
     const perfMs = normalizeEventTimeStamp(eventTimeStampMs);
     const nowMs = performance.now();
@@ -92,7 +112,7 @@ export function createAudioEngine() {
   function setSilent(flag) {
     silentMode = Boolean(flag);
     if (silentMode) {
-      stopSustainedTrumpetNote(null);
+      stopSustainedTrumpetNote(null, { immediate: true });
       if (masterGain && audioCtx) {
         masterGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.015);
       }
@@ -107,6 +127,30 @@ export function createAudioEngine() {
 
   function setTapSoundEnabled(flag) {
     tapSoundEnabled = Boolean(flag);
+  }
+
+  function addAttackBreath(ctx, startTime, freq) {
+    try {
+      const src = ctx.createBufferSource();
+      src.buffer = ensureNoiseBuffer(ctx);
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(Math.min(4000, Math.max(1200, freq * 3.2)), startTime);
+      bp.Q.setValueAtTime(1.4, startTime);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.032, startTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.024);
+
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(masterGain);
+      src.start(startTime);
+      src.stop(startTime + 0.03);
+      trackNode(src, startTime + 0.04);
+    } catch (_e) {
+      // Ignore breath transient errors
+    }
   }
 
   function playTrumpetNote(concertMidi, startTime, durationSec, velocity = 0.42) {
@@ -125,16 +169,33 @@ export function createAudioEngine() {
     osc2.type = 'triangle';
     osc2.frequency.setValueAtTime(freq * 1.0018, startTime);
 
+    // Subtle jazz vibrato on sustained notes
+    let lfo = null;
+    if (dur >= 0.32) {
+      lfo = ctx.createOscillator();
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(5.2, startTime);
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.setValueAtTime(0, startTime);
+      lfoGain.gain.linearRampToValueAtTime(3.2, startTime + 0.16);
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc1.frequency);
+      lfoGain.connect(osc2.frequency);
+      lfo.start(startTime);
+      lfo.stop(startTime + dur + 0.04);
+      trackNode(lfo, startTime + dur + 0.05);
+    }
+
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.Q.setValueAtTime(2.2, startTime);
+    filter.Q.setValueAtTime(2.1, startTime);
     filter.frequency.setValueAtTime(Math.min(3400, freq * 5.2), startTime);
-    filter.frequency.exponentialRampToValueAtTime(Math.min(2200, freq * 2.8), startTime + dur * 0.75);
+    filter.frequency.exponentialRampToValueAtTime(Math.min(2100, freq * 2.7), startTime + dur * 0.78);
 
     const gain = ctx.createGain();
     const peak = Math.min(0.55, velocity);
-    const attack = Math.min(0.028, dur * 0.25);
-    const release = Math.min(0.06, dur * 0.3);
+    const attack = Math.min(0.026, dur * 0.25);
+    const release = Math.min(0.11, dur * 0.35);
     const sustainEnd = Math.max(startTime + attack, startTime + dur - release);
 
     gain.gain.setValueAtTime(0.0001, startTime);
@@ -146,6 +207,9 @@ export function createAudioEngine() {
     osc2.connect(filter);
     filter.connect(gain);
     gain.connect(masterGain);
+    if (ambienceBus) gain.connect(ambienceBus);
+
+    addAttackBreath(ctx, startTime, freq);
 
     osc1.start(startTime);
     osc2.start(startTime);
@@ -156,12 +220,16 @@ export function createAudioEngine() {
     trackNode(osc2, startTime + dur + 0.03);
   }
 
-  function releaseSustainedVoice(voice, releaseSec = 0.035) {
+  function releaseSustainedVoice(voice, releaseSec = 0.14) {
     if (!voice || voice.released) return;
     voice.released = true;
     if (voice.releaseTimer) {
       clearTimeout(voice.releaseTimer);
       voice.releaseTimer = null;
+    }
+    if (voice.pendingReleaseTimer) {
+      clearTimeout(voice.pendingReleaseTimer);
+      voice.pendingReleaseTimer = null;
     }
     if (!audioCtx) return;
     const now = audioCtx.currentTime;
@@ -171,9 +239,9 @@ export function createAudioEngine() {
       voice.gain.gain.setValueAtTime(curGain, now);
       voice.gain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
     } catch (_e) {
-      // Ignore gain scheduling errors if node already stopped
+      // Ignore gain scheduling errors
     }
-    const stopAt = now + releaseSec + 0.02;
+    const stopAt = now + releaseSec + 0.025;
     try {
       voice.osc1.stop(stopAt);
     } catch (_e) {
@@ -184,15 +252,24 @@ export function createAudioEngine() {
     } catch (_e) {
       // Ignore
     }
+    if (voice.lfo) {
+      try {
+        voice.lfo.stop(stopAt);
+      } catch (_e) {
+        // Ignore
+      }
+    }
   }
 
-  function startSustainedTrumpetNote(concertMidi, pointerId = 'default', velocity = 0.48) {
+  function startSustainedTrumpetNote(concertMidi, pointerId = 'default', velocity = 0.48, options = {}) {
     if (silentMode) return;
     const ctx = ensureContext();
     if (!ctx || !masterGain) return;
 
+    const minDurationSec = Math.max(0.16, Math.min(1.2, options.minDurationSec ?? 0.24));
+
     if (sustainedVoice) {
-      releaseSustainedVoice(sustainedVoice, 0.018);
+      releaseSustainedVoice(sustainedVoice, 0.025);
       sustainedVoice = null;
     }
 
@@ -207,22 +284,43 @@ export function createAudioEngine() {
     osc2.type = 'triangle';
     osc2.frequency.setValueAtTime(freq * 1.0018, now);
 
+    let lfo = null;
+    try {
+      lfo = ctx.createOscillator();
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(5.2, now);
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.setValueAtTime(0, now);
+      lfoGain.gain.linearRampToValueAtTime(3.2, now + 0.22);
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc1.frequency);
+      lfoGain.connect(osc2.frequency);
+      lfo.start(now);
+      activeNodes.add(lfo);
+      lfo.onended = () => activeNodes.delete(lfo);
+    } catch (_e) {
+      lfo = null;
+    }
+
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.Q.setValueAtTime(2.4, now);
-    filter.frequency.setValueAtTime(Math.min(3600, freq * 5.4), now);
-    filter.frequency.exponentialRampToValueAtTime(Math.min(2300, freq * 3.0), now + 0.15);
+    filter.Q.setValueAtTime(2.2, now);
+    filter.frequency.setValueAtTime(Math.min(3500, freq * 5.2), now);
+    filter.frequency.exponentialRampToValueAtTime(Math.min(2200, freq * 2.9), now + 0.16);
 
     const gain = ctx.createGain();
-    const peak = Math.min(0.58, velocity);
+    const peak = Math.min(0.56, velocity);
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + 0.018);
-    gain.gain.linearRampToValueAtTime(peak * 0.84, now + 0.098);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.02);
+    gain.gain.linearRampToValueAtTime(peak * 0.84, now + 0.11);
 
     osc1.connect(filter);
     osc2.connect(filter);
     filter.connect(gain);
     gain.connect(masterGain);
+    if (ambienceBus) gain.connect(ambienceBus);
+
+    addAttackBreath(ctx, now, freq);
 
     osc1.start(now);
     osc2.start(now);
@@ -236,38 +334,104 @@ export function createAudioEngine() {
       pointerId,
       osc1,
       osc2,
+      lfo,
       filter,
       gain,
+      startTime: now,
+      minEndTime: now + minDurationSec,
       released: false,
       releaseTimer: null,
+      pendingReleaseTimer: null,
     };
 
     voice.releaseTimer = setTimeout(() => {
       if (sustainedVoice === voice) {
         sustainedVoice = null;
-        releaseSustainedVoice(voice, 0.05);
+        releaseSustainedVoice(voice, 0.14);
       }
     }, 6000);
 
     sustainedVoice = voice;
   }
 
-  function stopSustainedTrumpetNote(pointerId = null) {
+  function stopSustainedTrumpetNote(pointerId = null, options = {}) {
     if (!sustainedVoice) return;
     if (pointerId !== null && sustainedVoice.pointerId !== pointerId) return;
     const voice = sustainedVoice;
+    const immediate = Boolean(options.immediate);
+
+    if (immediate || !audioCtx) {
+      sustainedVoice = null;
+      releaseSustainedVoice(voice, 0.035);
+      return;
+    }
+
+    const now = audioCtx.currentTime;
+    const remainingSec = voice.minEndTime - now;
+    if (remainingSec > 0.015) {
+      if (!voice.pendingReleaseTimer) {
+        voice.pendingReleaseTimer = setTimeout(() => {
+          if (sustainedVoice === voice) {
+            sustainedVoice = null;
+          }
+          releaseSustainedVoice(voice, 0.14);
+        }, Math.round(remainingSec * 1000));
+      }
+      return;
+    }
+
     sustainedVoice = null;
-    releaseSustainedVoice(voice, 0.035);
+    releaseSustainedVoice(voice, 0.14);
   }
 
-  function playConcertChord(concertChord, startTime, durationSec) {
-    if (silentMode || !concertChord || !concertChord.concertVoicing) return;
+  function playWalkingBassNote(concertMidi, startTime, durationSec) {
+    if (silentMode) return;
     const ctx = ensureContext();
     if (!ctx || !masterGain) return;
 
-    const dur = Math.max(0.2, durationSec);
-    const voicing = concertChord.concertVoicing;
-    const perNoteGain = 0.11 / Math.max(1, voicing.length / 2);
+    const dur = Math.max(0.12, durationSec);
+    const freq = midiToFreq(concertMidi);
+
+    const osc1 = ctx.createOscillator();
+    osc1.type = 'triangle';
+    osc1.frequency.setValueAtTime(freq, startTime);
+
+    const osc2 = ctx.createOscillator();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(freq, startTime);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(520, startTime);
+    filter.frequency.exponentialRampToValueAtTime(220, startTime + dur * 0.8);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(0.26, startTime + 0.014);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+
+    osc1.start(startTime);
+    osc2.start(startTime);
+    osc1.stop(startTime + dur + 0.02);
+    osc2.stop(startTime + dur + 0.02);
+    trackNode(osc1, startTime + dur + 0.03);
+    trackNode(osc2, startTime + dur + 0.03);
+  }
+
+  function playCompingChord(concertChord, startTime, durationSec, velocity = 0.13) {
+    if (silentMode || !concertChord) return;
+    const voicing = concertChord.shellVoicing || concertChord.concertVoicing;
+    if (!voicing || voicing.length === 0) return;
+    const ctx = ensureContext();
+    if (!ctx || !masterGain) return;
+
+    const dur = Math.max(0.14, durationSec);
+    const perNoteGain = velocity / Math.max(1, voicing.length / 2);
 
     voicing.forEach((midi) => {
       const freq = midiToFreq(midi);
@@ -277,21 +441,27 @@ export function createAudioEngine() {
 
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(1400, startTime);
+      filter.frequency.setValueAtTime(1550, startTime);
+      filter.frequency.exponentialRampToValueAtTime(850, startTime + dur);
 
       const gain = ctx.createGain();
       gain.gain.setValueAtTime(0.0001, startTime);
-      gain.gain.linearRampToValueAtTime(perNoteGain, startTime + 0.03);
+      gain.gain.linearRampToValueAtTime(perNoteGain, startTime + 0.018);
       gain.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
 
       osc.connect(filter);
       filter.connect(gain);
       gain.connect(masterGain);
+      if (ambienceBus) gain.connect(ambienceBus);
 
       osc.start(startTime);
       osc.stop(startTime + dur + 0.02);
       trackNode(osc, startTime + dur + 0.03);
     });
+  }
+
+  function playConcertChord(concertChord, startTime, durationSec) {
+    playCompingChord(concertChord, startTime, durationSec, 0.14);
   }
 
   function playWoodClick(startTime, accented = false, quick = false) {
@@ -329,7 +499,7 @@ export function createAudioEngine() {
     hp.frequency.setValueAtTime(5200, startTime);
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(accent ? 0.14 : 0.08, startTime);
+    gain.gain.setValueAtTime(accent ? 0.13 : 0.075, startTime);
     gain.gain.exponentialRampToValueAtTime(0.0001, startTime + (accent ? 0.18 : 0.1));
 
     src.connect(hp);
@@ -354,7 +524,7 @@ export function createAudioEngine() {
     bp.Q.setValueAtTime(1.8, startTime);
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.18, startTime);
+    gain.gain.setValueAtTime(0.17, startTime);
     gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.05);
 
     src.connect(bp);
@@ -372,9 +542,64 @@ export function createAudioEngine() {
     playWoodClick(ctx.currentTime, true, true);
   }
 
+  function scheduleBarBacking(bar, nextBar, barStartClock, secPerBeat, feel, beatsPerBar) {
+    if (!bar) return;
+    const chord = bar.chord;
+    const nextChord = nextBar ? nextBar.chord : null;
+
+    // Walking bass (1 note per beat)
+    const bassNotes = buildWalkingBassBar(chord, nextChord, beatsPerBar);
+    for (let b = 0; b < beatsPerBar; b += 1) {
+      const bt = barStartClock + b * secPerBeat;
+      if (bassNotes[b]) {
+        playWalkingBassNote(bassNotes[b], bt, secPerBeat * 0.9);
+      }
+
+      if (feel === 'swing') {
+        if (beatsPerBar === 3) {
+          playRideCymbal(bt, b === 0);
+          if (b === 1) playHiHatChick(bt);
+          if (b === 2) playRideCymbal(bt + DEFAULT_SWING_RATIO * secPerBeat, false);
+        } else {
+          playRideCymbal(bt, b === 0 || b === 2);
+          if (b === 1 || b === 3) {
+            playHiHatChick(bt);
+            playRideCymbal(bt + DEFAULT_SWING_RATIO * secPerBeat, false);
+          }
+        }
+      } else {
+        playWoodClick(bt, b === 0);
+        if (b === 1 || (beatsPerBar === 4 && b === 3)) {
+          playHiHatChick(bt);
+        }
+      }
+    }
+
+    // Syncopated Jazz Piano Comping
+    if (chord) {
+      if (feel === 'swing') {
+        if (beatsPerBar === 3) {
+          playCompingChord(chord, barStartClock, 0.85 * secPerBeat, 0.11);
+          playCompingChord(chord, barStartClock + (1 + DEFAULT_SWING_RATIO) * secPerBeat, 0.95 * secPerBeat, 0.09);
+        } else {
+          // Classic Charleston comping (beat 1 + and-of-2)
+          playCompingChord(chord, barStartClock, 0.85 * secPerBeat, 0.12);
+          playCompingChord(chord, barStartClock + (1 + DEFAULT_SWING_RATIO) * secPerBeat, 1.15 * secPerBeat, 0.1);
+        }
+      } else {
+        // Bossa/Straight syncopated comping
+        playCompingChord(chord, barStartClock, 0.9 * secPerBeat, 0.11);
+        playCompingChord(chord, barStartClock + 1.5 * secPerBeat, 0.9 * secPerBeat, 0.09);
+        if (beatsPerBar === 4) {
+          playCompingChord(chord, barStartClock + 3.0 * secPerBeat, 0.65 * secPerBeat, 0.08);
+        }
+      }
+    }
+  }
+
   function stopAll() {
     isRunning = false;
-    stopSustainedTrumpetNote(null);
+    stopSustainedTrumpetNote(null, { immediate: true });
     if (lookaheadTimer !== null) {
       clearInterval(lookaheadTimer);
       lookaheadTimer = null;
@@ -401,9 +626,10 @@ export function createAudioEngine() {
   function playPhrasePreview(phrase, { withBacking = true, tempoScale = 1, onNoteActive, onComplete } = {}) {
     stopAll();
     const scaledTempo = Math.max(45, Math.round(phrase.tempo * tempoScale));
-    const scaledPhrase = { ...phrase, tempo: scaledTempo };
+    const beatsPerBar = phrase.beatsPerBar || 4;
+    const scaledPhrase = { ...phrase, tempo: scaledTempo, beatsPerBar };
     const secPerBeat = 60 / scaledTempo;
-    const totalBeats = scaledPhrase.bars.length * 4;
+    const totalBeats = scaledPhrase.bars.length * beatsPerBar;
     const totalSec = totalBeats * secPerBeat;
 
     const ctx = silentMode ? null : ensureContext();
@@ -413,16 +639,10 @@ export function createAudioEngine() {
 
     if (useAudioClock) {
       scaledPhrase.bars.forEach((bar, bIdx) => {
-        const barStart = startClock + bIdx * 4 * secPerBeat;
-        if (withBacking && bar.chord) {
-          playConcertChord(bar.chord, barStart, 3.8 * secPerBeat);
-        }
-        for (let b = 0; b < 4; b += 1) {
-          const bt = barStart + b * secPerBeat;
-          if (b === 1 || b === 3) {
-            playHiHatChick(bt);
-          }
-          playRideCymbal(bt, b === 0 || b === 2);
+        const barStart = startClock + bIdx * beatsPerBar * secPerBeat;
+        if (withBacking) {
+          const nextBar = bIdx + 1 < scaledPhrase.bars.length ? scaledPhrase.bars[bIdx + 1] : null;
+          scheduleBarBacking(bar, nextBar, barStart, secPerBeat, scaledPhrase.feel, beatsPerBar);
         }
       });
 
@@ -433,7 +653,7 @@ export function createAudioEngine() {
           const ev = events[e];
           if (ev.isRest || ev.tiedFromPrev || !ev.note) continue;
 
-          const startSec = beatToSeconds(b, ev.beat, scaledTempo, scaledPhrase.feel, DEFAULT_SWING_RATIO);
+          const startSec = beatToSeconds(b, ev.beat, scaledTempo, scaledPhrase.feel, DEFAULT_SWING_RATIO, beatsPerBar);
           let endBar = b;
           let endBeat = ev.beat + ev.duration;
           let curEv = ev;
@@ -453,7 +673,7 @@ export function createAudioEngine() {
             endBar = curB;
             endBeat = curEv.beat + curEv.duration;
           }
-          const endSec = beatToSeconds(endBar, endBeat, scaledTempo, scaledPhrase.feel, DEFAULT_SWING_RATIO);
+          const endSec = beatToSeconds(endBar, endBeat, scaledTempo, scaledPhrase.feel, DEFAULT_SWING_RATIO, beatsPerBar);
           playTrumpetNote(ev.note.concertMidi, startClock + startSec, Math.max(0.08, endSec - startSec) * 0.94, 0.44);
         }
       }
@@ -463,7 +683,7 @@ export function createAudioEngine() {
     scaledPhrase.bars.forEach((bar, bIdx) => {
       bar.events.forEach((ev) => {
         if (ev.isRest || !ev.note) return;
-        const onset = beatToSeconds(bIdx, ev.beat, scaledTempo, scaledPhrase.feel, DEFAULT_SWING_RATIO);
+        const onset = beatToSeconds(bIdx, ev.beat, scaledTempo, scaledPhrase.feel, DEFAULT_SWING_RATIO, beatsPerBar);
         noteTimeline.push({ id: ev.id, barIndex: bIdx, beat: ev.beat, onset });
       });
     });
@@ -482,8 +702,8 @@ export function createAudioEngine() {
 
       if (elapsed >= 0) {
         const beatPos = elapsed / secPerBeat;
-        const barIndex = Math.min(scaledPhrase.bars.length - 1, Math.floor(beatPos / 4));
-        const beat = beatPos - barIndex * 4;
+        const barIndex = Math.min(scaledPhrase.bars.length - 1, Math.floor(beatPos / beatsPerBar));
+        const beat = beatPos - barIndex * beatsPerBar;
         let activeId = null;
         for (let i = noteTimeline.length - 1; i >= 0; i -= 1) {
           if (elapsed >= noteTimeline[i].onset) {
@@ -521,9 +741,10 @@ export function createAudioEngine() {
   } = {}) {
     stopAll();
     const tempo = phrase.tempo;
+    const beatsPerBar = phrase.beatsPerBar || 4;
     const secPerBeat = 60 / tempo;
-    const countInBeats = 4;
-    const phraseBeats = phrase.bars.length * 4;
+    const countInBeats = beatsPerBar;
+    const phraseBeats = phrase.bars.length * beatsPerBar;
     const totalBeats = countInBeats + phraseBeats;
 
     const ctx = silentMode ? null : ensureContext();
@@ -534,41 +755,34 @@ export function createAudioEngine() {
     isRunning = true;
 
     let nextBeatToSchedule = 0;
-    const scheduleAheadSec = 0.14;
+    const scheduleAheadSec = 0.16;
+    const scheduledBars = new Set();
 
     function scheduleBeat(globalBeat) {
       if (!useAudioClock) return;
       const t = startClock + globalBeat * secPerBeat;
       if (globalBeat < countInBeats) {
-        playWoodClick(t, globalBeat === 0 || globalBeat === 2);
+        playWoodClick(t, globalBeat === 0 || (beatsPerBar === 4 && globalBeat === 2));
         return;
       }
 
       const phraseBeat = globalBeat - countInBeats;
-      const barIdx = Math.floor(phraseBeat / 4);
-      const beatInBar = phraseBeat % 4;
+      const barIdx = Math.floor(phraseBeat / beatsPerBar);
+      const beatInBar = phraseBeat % beatsPerBar;
 
-      if (beatInBar === 0 && phrase.bars[barIdx] && phrase.bars[barIdx].chord) {
-        playConcertChord(phrase.bars[barIdx].chord, t, 3.8 * secPerBeat);
-      }
+      if (beatInBar === 0 && !scheduledBars.has(barIdx)) {
+        scheduledBars.add(barIdx);
+        const curBar = phrase.bars[barIdx];
+        const nextBar = barIdx + 1 < phrase.bars.length ? phrase.bars[barIdx + 1] : null;
+        scheduleBarBacking(curBar, nextBar, t, secPerBeat, phrase.feel, beatsPerBar);
 
-      if (phrase.feel === 'swing') {
-        playRideCymbal(t, beatInBar === 0 || beatInBar === 2);
-        if (beatInBar === 1 || beatInBar === 3) {
-          playHiHatChick(t);
-          playRideCymbal(t + DEFAULT_SWING_RATIO * secPerBeat, false);
+        if (playMelodyGuide && curBar) {
+          curBar.events.forEach((ev) => {
+            if (ev.isRest || ev.tiedFromPrev || !ev.note) return;
+            const evSec = beatToSeconds(0, ev.beat, tempo, phrase.feel, DEFAULT_SWING_RATIO, beatsPerBar);
+            playTrumpetNote(ev.note.concertMidi, t + evSec, Math.max(0.1, ev.duration * secPerBeat * 0.9), 0.34);
+          });
         }
-      } else {
-        playWoodClick(t, beatInBar === 0);
-      }
-
-      if (playMelodyGuide && beatInBar === 0 && phrase.bars[barIdx]) {
-        const events = phrase.bars[barIdx].events;
-        events.forEach((ev) => {
-          if (ev.isRest || ev.tiedFromPrev || !ev.note) return;
-          const evSec = beatToSeconds(0, ev.beat, tempo, phrase.feel, DEFAULT_SWING_RATIO);
-          playTrumpetNote(ev.note.concertMidi, t + evSec, Math.max(0.1, ev.duration * secPerBeat * 0.9), 0.34);
-        });
       }
     }
 
@@ -610,10 +824,10 @@ export function createAudioEngine() {
 
       const elapsedPhraseSec = now - phraseStartClock;
       const isCountIn = elapsedPhraseSec < 0;
-      const countInBeat = isCountIn ? Math.max(1, Math.min(4, Math.floor(Math.max(0, fromStart) / secPerBeat) + 1)) : 4;
+      const countInBeat = isCountIn ? Math.max(1, Math.min(countInBeats, Math.floor(Math.max(0, fromStart) / secPerBeat) + 1)) : countInBeats;
       const phraseBeatFloat = Math.max(0, elapsedPhraseSec / secPerBeat);
-      const barIndex = Math.min(phrase.bars.length - 1, Math.floor(phraseBeatFloat / 4));
-      const beatInBar = Math.min(4, phraseBeatFloat - barIndex * 4);
+      const barIndex = Math.min(phrase.bars.length - 1, Math.floor(phraseBeatFloat / beatsPerBar));
+      const beatInBar = Math.min(beatsPerBar, phraseBeatFloat - barIndex * beatsPerBar);
 
       if (onFrame) {
         onFrame({
@@ -626,6 +840,96 @@ export function createAudioEngine() {
         });
       }
 
+      rafId = requestAnimationFrame(frameLoop);
+    }
+
+    rafId = requestAnimationFrame(frameLoop);
+
+    return {
+      getElapsedPhraseSec,
+    };
+  }
+
+  function startEndlessTapTransport({
+    tempo = 100,
+    feel = 'swing',
+    beatsPerBar = 4,
+    getBarByIndex,
+    onFrame,
+  } = {}) {
+    stopAll();
+    const secPerBeat = 60 / tempo;
+    const countInBeats = beatsPerBar;
+    const ctx = silentMode ? null : ensureContext();
+    const useAudioClock = Boolean(ctx && !silentMode);
+    const startClock = useAudioClock ? ctx.currentTime + 0.12 : performance.now() / 1000 + 0.12;
+    const phraseStartClock = startClock + countInBeats * secPerBeat;
+
+    isRunning = true;
+    let nextBeatToSchedule = 0;
+    const scheduleAheadSec = 0.2;
+    const scheduledBars = new Set();
+
+    function scheduleBeat(globalBeat) {
+      if (!useAudioClock) return;
+      const t = startClock + globalBeat * secPerBeat;
+      if (globalBeat < countInBeats) {
+        playWoodClick(t, globalBeat === 0 || (beatsPerBar === 4 && globalBeat === 2));
+        return;
+      }
+
+      const phraseBeat = globalBeat - countInBeats;
+      const barIdx = Math.floor(phraseBeat / beatsPerBar);
+      const beatInBar = phraseBeat % beatsPerBar;
+
+      if (beatInBar === 0 && !scheduledBars.has(barIdx)) {
+        scheduledBars.add(barIdx);
+        const curBar = getBarByIndex ? getBarByIndex(barIdx) : null;
+        const nextBar = getBarByIndex ? getBarByIndex(barIdx + 1) : null;
+        scheduleBarBacking(curBar, nextBar, t, secPerBeat, feel, beatsPerBar);
+      }
+    }
+
+    if (useAudioClock) {
+      lookaheadTimer = setInterval(() => {
+        if (!isRunning) return;
+        const horizon = ctx.currentTime + scheduleAheadSec;
+        while (true) {
+          const beatTime = startClock + nextBeatToSchedule * secPerBeat;
+          if (beatTime > horizon) break;
+          scheduleBeat(nextBeatToSchedule);
+          nextBeatToSchedule += 1;
+        }
+      }, 25);
+    }
+
+    function getElapsedPhraseSec(eventTimeStampMs = null) {
+      const clockSec = useAudioClock
+        ? getOutputClockTime(ctx, eventTimeStampMs)
+        : normalizeEventTimeStamp(eventTimeStampMs) / 1000;
+      return clockSec - phraseStartClock;
+    }
+
+    function frameLoop() {
+      if (!isRunning) return;
+      const now = useAudioClock ? getOutputClockTime(ctx) : performance.now() / 1000;
+      const fromStart = now - startClock;
+      const elapsedPhraseSec = now - phraseStartClock;
+      const isCountIn = elapsedPhraseSec < 0;
+      const countInBeat = isCountIn ? Math.max(1, Math.min(countInBeats, Math.floor(Math.max(0, fromStart) / secPerBeat) + 1)) : countInBeats;
+      const phraseBeatFloat = Math.max(0, elapsedPhraseSec / secPerBeat);
+      const barIndex = Math.floor(phraseBeatFloat / beatsPerBar);
+      const beatInBar = Math.min(beatsPerBar, phraseBeatFloat - barIndex * beatsPerBar);
+
+      if (onFrame) {
+        onFrame({
+          isCountIn,
+          countInBeat,
+          barIndex,
+          beatInBar,
+          elapsedPhraseSec,
+        });
+      }
       rafId = requestAnimationFrame(frameLoop);
     }
 
@@ -719,6 +1023,7 @@ export function createAudioEngine() {
     playStartingHint,
     playPhrasePreview,
     startSwingTapTransport,
+    startEndlessTapTransport,
     startCalibrationMetronome,
     stopAll,
     isRunning: () => isRunning,

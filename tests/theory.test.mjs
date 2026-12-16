@@ -6,6 +6,7 @@ import {
   KEYS,
   TRUMPET_FINGERINGS,
   buildConcertChord,
+  buildWalkingBassBar,
   concertToWrittenMidi,
   getConcertChordDegree,
   getTrumpetFingering,
@@ -66,4 +67,24 @@ test('Concert chords map cleanly to written trumpet solfege and degrees', () => 
   const f7 = buildConcertChord(5, '7', KEYS.concertBb);
   assert.equal(f7.symbol, 'F7');
   assert.deepEqual(f7.writtenTonePcs, [7, 11, 2, 5]);
+});
+
+test('buildConcertChord supports 7b9, m6, guide tones, shell voicings, and buildWalkingBassBar', () => {
+  const g7b9 = buildConcertChord(7, '7b9', KEYS.concertBb);
+  assert.equal(g7b9.symbol, 'G7(♭9)');
+  assert.equal(g7b9.guideToneWrittenPcs.length, 2);
+  assert.equal(g7b9.shellVoicing.length, 3);
+  g7b9.shellVoicing.forEach((m) => assert.ok(m >= 53 && m <= 67));
+
+  const cm6 = buildConcertChord(0, 'm6', KEYS.concertBb);
+  assert.equal(cm6.symbol, 'Cm6');
+
+  const dm7b5 = buildConcertChord(2, 'm7b5', KEYS.concertBb);
+  const bass4 = buildWalkingBassBar(dm7b5, g7b9, 4);
+  assert.equal(bass4.length, 4);
+  bass4.forEach((m) => assert.ok(m >= 38 && m <= 60));
+
+  const bass3 = buildWalkingBassBar(dm7b5, g7b9, 3);
+  assert.equal(bass3.length, 3);
+  bass3.forEach((m) => assert.ok(m >= 38 && m <= 60));
 });

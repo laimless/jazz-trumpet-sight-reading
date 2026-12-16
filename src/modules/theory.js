@@ -291,6 +291,8 @@ export const CHORD_INTERVALS = {
   m7: [0, 3, 7, 10],
   '7': [0, 4, 7, 10],
   m7b5: [0, 3, 6, 10],
+  '7b9': [0, 4, 7, 10],
+  m6: [0, 3, 7, 9],
 };
 
 export const DEGREE_LABELS = ['R', '♭9', '9', 'm3', '3', '11', '♯11', '5', '♭13', '13', '♭7', '7'];
@@ -365,7 +367,8 @@ export function buildConcertChord(concertRootPc, quality = 'Maj7', keyDef = null
   const intervals = CHORD_INTERVALS[quality] || CHORD_INTERVALS.Maj7;
   const useSharpNames = Boolean(keyDef && keyDef.sharps >= 2);
   const rootName = useSharpNames ? CONCERT_ROOT_SHARP_NAMES[pc] : CONCERT_ROOT_FLAT_NAMES[pc];
-  const symbol = `${rootName}${quality === 'm7b5' ? 'm7♭5' : quality}`;
+  const qualityLabel = quality === 'm7b5' ? 'm7♭5' : quality === '7b9' ? '7(♭9)' : quality;
+  const symbol = `${rootName}${qualityLabel}`;
 
   // Voice chord smoothly around C3 (48) - A4 (69) for soft EP accompaniment.
   const baseRoot = pc <= 4 ? 48 + pc : 36 + pc;
@@ -377,6 +380,21 @@ export function buildConcertChord(concertRootPc, quality = 'Maj7', keyDef = null
   }).sort((a, b) => a - b);
 
   const writtenTonePcs = intervals.map((iv) => (pc + iv + 2) % 12);
+  const guideToneWrittenPcs = [(pc + intervals[1] + 2) % 12, (pc + intervals[3] + 2) % 12];
+
+  // Shell voicing (3rd, 7th/6th, and 9th/5th) placed smoothly in F3(53) - G4(67) for jazz piano comping.
+  const colorIv = quality === '7b9' ? 13 : quality === 'm7b5' ? 6 : 14;
+  const rawShell = [intervals[1], intervals[3], colorIv];
+  const shellVoicing = rawShell.map((iv) => {
+    let note = 48 + ((pc + iv) % 12);
+    if (note < 53) note += 12;
+    if (note > 67) note -= 12;
+    return note;
+  }).sort((a, b) => a - b);
+
+  // Bass root in upright bass register E2 (40) - Eb3 (51).
+  const rawBass = 36 + pc;
+  const bassRootMidi = rawBass < 40 ? rawBass + 12 : rawBass;
 
   return {
     rootPc: pc,
@@ -385,7 +403,43 @@ export function buildConcertChord(concertRootPc, quality = 'Maj7', keyDef = null
     intervals,
     concertVoicing,
     writtenTonePcs,
+    guideToneWrittenPcs,
+    shellVoicing,
+    bassRootMidi,
   };
+}
+
+function clampBassMidi(midi) {
+  let m = midi;
+  while (m < 38) m += 12;
+  while (m > 60) m -= 12;
+  return m;
+}
+
+export function buildWalkingBassBar(chord, nextChord = null, beatsPerBar = 4) {
+  if (!chord) return [];
+  const root = clampBassMidi(chord.bassRootMidi || (36 + (chord.rootPc || 0)));
+  const ivs = chord.intervals || CHORD_INTERVALS.Maj7;
+  const third = clampBassMidi(root + ivs[1]);
+  const fifth = clampBassMidi(root + ivs[2]);
+  const seventh = clampBassMidi(root + (ivs[3] ?? 10));
+
+  let approach = fifth;
+  if (nextChord) {
+    const nextRoot = clampBassMidi(nextChord.bassRootMidi || (36 + (nextChord.rootPc || 0)));
+    const diff = nextRoot - root;
+    const step = diff >= 0 ? -1 : 1;
+    approach = clampBassMidi(nextRoot + step);
+    if (approach === root) {
+      approach = clampBassMidi(nextRoot + 1);
+    }
+  }
+
+  if (beatsPerBar === 3) {
+    return [root, third, approach];
+  }
+  const beat3 = fifth !== approach ? fifth : seventh;
+  return [root, third, beat3, approach];
 }
 
 export function getConcertChordDegree(writtenMidi, concertChord) {

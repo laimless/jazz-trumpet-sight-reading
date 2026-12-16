@@ -50,14 +50,14 @@ test('Generated PNG icons and SVG icon are valid', () => {
   assert.ok(svg.startsWith('<svg') && svg.endsWith('</svg>'));
 });
 
-test('sw.js v3 precaches all multi-file ES module assets and every precache URL exists on disk', () => {
+test('sw.js v4 precaches all multi-file ES module assets and every precache URL exists on disk', () => {
   const swPath = path.join(ROOT_DIR, 'sw.js');
   const swCode = fs.readFileSync(swPath, 'utf8');
   // Validate JS syntax
   // eslint-disable-next-line no-new-func
   new Function(swCode);
 
-  assert.ok(swCode.includes("jazz-trumpet-sr-v3"), 'sw.js must bump cache version to v3');
+  assert.ok(swCode.includes("jazz-trumpet-sr-v4"), 'sw.js must bump cache version to v4');
 
   const expectedAssets = [
     './',
@@ -96,7 +96,9 @@ test('Multi-file index.html loads native CSS/ES modules, PWA tags, and GitHub Pa
   assert.ok(html.includes('btnCalibStart'));
   assert.ok(html.includes('btnToggleTapSound'));
   assert.ok(html.includes('🎺 音符を鳴らす'));
-  assert.ok(html.includes('押している間は音が伸びます'));
+  assert.ok(html.includes('タイミングに合わせてタップ'));
+  assert.ok(html.includes('btnDailyStart'));
+  assert.ok(html.includes('btnTapAutoTempo'));
 
   assert.ok(fs.existsSync(path.join(ROOT_DIR, '.nojekyll')));
   assert.ok(fs.existsSync(path.join(ROOT_DIR, '.gitignore')));

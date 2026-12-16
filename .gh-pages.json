@@ -9,6 +9,7 @@
     "tests/patterns.test.mjs",
     "tests/grading.test.mjs",
     "tests/staffSvg.test.mjs",
+    "tests/storage.test.mjs",
     "tests/pwa.test.mjs"
   ],
   "exclude": [".git", "node_modules", ".DS_Store", "Thumbs.db", "template.html", "build.mjs"]
