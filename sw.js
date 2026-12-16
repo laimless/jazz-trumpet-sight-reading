@@ -1,7 +1,7 @@
 // Offline Service Worker v2 for Jazz Trumpet Sight-Reading Trainer (native multi-file ES modules).
 // Uses relative paths so it works under GitHub Pages project subpaths (/<repo>/).
 
-const CACHE_NAME = 'jazz-trumpet-sr-v2';
+const CACHE_NAME = 'jazz-trumpet-sr-v3';
 
 const PRECACHE_URLS = [
   './',

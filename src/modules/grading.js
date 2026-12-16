@@ -230,3 +230,50 @@ export function summarizeTapResults(targets, judgmentsMap, extraCount = 0) {
     tendencyText,
   };
 }
+
+export function findNearestTargetPitch(
+  phrase,
+  targets,
+  tapSec,
+  matchedEventId = null,
+  latencyOffsetMs = 0,
+) {
+  const findConcertMidiByEventId = (evId) => {
+    if (!phrase || !Array.isArray(phrase.bars) || !evId) return null;
+    for (let b = 0; b < phrase.bars.length; b += 1) {
+      const events = phrase.bars[b].events || [];
+      for (let e = 0; e < events.length; e += 1) {
+        const ev = events[e];
+        if (ev.id === evId && ev.note && typeof ev.note.concertMidi === 'number') {
+          return ev.note.concertMidi;
+        }
+      }
+    }
+    return null;
+  };
+
+  if (matchedEventId) {
+    const exactMidi = findConcertMidiByEventId(matchedEventId);
+    if (exactMidi !== null) return exactMidi;
+  }
+
+  if (Array.isArray(targets) && targets.length > 0) {
+    const adjustedTapSec = tapSec - latencyOffsetMs / 1000;
+    let bestTarget = null;
+    let bestDiff = Infinity;
+    for (let i = 0; i < targets.length; i += 1) {
+      const diff = Math.abs(adjustedTapSec - targets[i].expectedSec);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestTarget = targets[i];
+      }
+    }
+    if (bestTarget) {
+      const nearestMidi = findConcertMidiByEventId(bestTarget.eventId);
+      if (nearestMidi !== null) return nearestMidi;
+    }
+  }
+
+  // Fallback: Concert Bb3 (Written C4)
+  return 58;
+}

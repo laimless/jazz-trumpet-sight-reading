@@ -22,6 +22,7 @@ export function createAudioEngine() {
   let tapSoundEnabled = true;
 
   const activeNodes = new Set();
+  let sustainedVoice = null;
   let lookaheadTimer = null;
   let rafId = null;
   let isRunning = false;
@@ -90,8 +91,11 @@ export function createAudioEngine() {
 
   function setSilent(flag) {
     silentMode = Boolean(flag);
-    if (silentMode && masterGain && audioCtx) {
-      masterGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.015);
+    if (silentMode) {
+      stopSustainedTrumpetNote(null);
+      if (masterGain && audioCtx) {
+        masterGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.015);
+      }
     } else if (!silentMode && masterGain && audioCtx) {
       masterGain.gain.setTargetAtTime(0.85, audioCtx.currentTime, 0.02);
     }
@@ -150,6 +154,110 @@ export function createAudioEngine() {
 
     trackNode(osc1, startTime + dur + 0.03);
     trackNode(osc2, startTime + dur + 0.03);
+  }
+
+  function releaseSustainedVoice(voice, releaseSec = 0.035) {
+    if (!voice || voice.released) return;
+    voice.released = true;
+    if (voice.releaseTimer) {
+      clearTimeout(voice.releaseTimer);
+      voice.releaseTimer = null;
+    }
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    try {
+      const curGain = Math.max(0.0001, voice.gain.gain.value);
+      voice.gain.gain.cancelScheduledValues(now);
+      voice.gain.gain.setValueAtTime(curGain, now);
+      voice.gain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
+    } catch (_e) {
+      // Ignore gain scheduling errors if node already stopped
+    }
+    const stopAt = now + releaseSec + 0.02;
+    try {
+      voice.osc1.stop(stopAt);
+    } catch (_e) {
+      // Ignore
+    }
+    try {
+      voice.osc2.stop(stopAt);
+    } catch (_e) {
+      // Ignore
+    }
+  }
+
+  function startSustainedTrumpetNote(concertMidi, pointerId = 'default', velocity = 0.48) {
+    if (silentMode) return;
+    const ctx = ensureContext();
+    if (!ctx || !masterGain) return;
+
+    if (sustainedVoice) {
+      releaseSustainedVoice(sustainedVoice, 0.018);
+      sustainedVoice = null;
+    }
+
+    const now = ctx.currentTime;
+    const freq = midiToFreq(concertMidi);
+
+    const osc1 = ctx.createOscillator();
+    osc1.type = 'sawtooth';
+    osc1.frequency.setValueAtTime(freq, now);
+
+    const osc2 = ctx.createOscillator();
+    osc2.type = 'triangle';
+    osc2.frequency.setValueAtTime(freq * 1.0018, now);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.Q.setValueAtTime(2.4, now);
+    filter.frequency.setValueAtTime(Math.min(3600, freq * 5.4), now);
+    filter.frequency.exponentialRampToValueAtTime(Math.min(2300, freq * 3.0), now + 0.15);
+
+    const gain = ctx.createGain();
+    const peak = Math.min(0.58, velocity);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.018);
+    gain.gain.linearRampToValueAtTime(peak * 0.84, now + 0.098);
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+
+    osc1.start(now);
+    osc2.start(now);
+
+    activeNodes.add(osc1);
+    activeNodes.add(osc2);
+    osc1.onended = () => activeNodes.delete(osc1);
+    osc2.onended = () => activeNodes.delete(osc2);
+
+    const voice = {
+      pointerId,
+      osc1,
+      osc2,
+      filter,
+      gain,
+      released: false,
+      releaseTimer: null,
+    };
+
+    voice.releaseTimer = setTimeout(() => {
+      if (sustainedVoice === voice) {
+        sustainedVoice = null;
+        releaseSustainedVoice(voice, 0.05);
+      }
+    }, 6000);
+
+    sustainedVoice = voice;
+  }
+
+  function stopSustainedTrumpetNote(pointerId = null) {
+    if (!sustainedVoice) return;
+    if (pointerId !== null && sustainedVoice.pointerId !== pointerId) return;
+    const voice = sustainedVoice;
+    sustainedVoice = null;
+    releaseSustainedVoice(voice, 0.035);
   }
 
   function playConcertChord(concertChord, startTime, durationSec) {
@@ -266,6 +374,7 @@ export function createAudioEngine() {
 
   function stopAll() {
     isRunning = false;
+    stopSustainedTrumpetNote(null);
     if (lookaheadTimer !== null) {
       clearInterval(lookaheadTimer);
       lookaheadTimer = null;
@@ -605,6 +714,8 @@ export function createAudioEngine() {
     isSilent,
     setTapSoundEnabled,
     playTapClick,
+    startSustainedTrumpetNote,
+    stopSustainedTrumpetNote,
     playStartingHint,
     playPhrasePreview,
     startSwingTapTransport,

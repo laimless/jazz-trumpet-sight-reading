@@ -1,6 +1,7 @@
 {
   "repoUrl": "https://github.com/laimless/jazz-trumpet-sight-reading.git",
   "branch": "main",
+  "mode": "direct",
   "testCommand": [
     "node",
     "--test",

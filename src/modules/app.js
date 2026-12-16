@@ -2,7 +2,7 @@
 
 import { ALL_KEY_IDS, KEYS, getKeyDef, pickKeyId } from './theory.js';
 import { clonePhraseWithTempo, generateFlashPhrase, generateSwingTapPhrase } from './patterns.js';
-import { extractTargetOnsets, judgeTap, summarizeTapResults } from './grading.js';
+import { extractTargetOnsets, findNearestTargetPitch, judgeTap, summarizeTapResults } from './grading.js';
 import {
   appendSvgJudgment,
   getStaffLayout,
@@ -22,10 +22,16 @@ import {
 } from './storage.js';
 
 export function initSightReadingApp() {
+  function getTapFeedbackMode() {
+    const mode = state.settings.tapFeedbackMode;
+    if (mode === 'trumpet' || mode === 'click' || mode === 'off') return mode;
+    return state.settings.tapSoundEnabled === false ? 'off' : 'trumpet';
+  }
+
   const state = loadAppState();
   const audio = createAudioEngine();
   audio.setSilent(state.settings.silentMode);
-  audio.setTapSoundEnabled(state.settings.tapSoundEnabled !== false);
+  audio.setTapSoundEnabled(getTapFeedbackMode() === 'click');
 
   // DOM References
   const btnSilentToggle = document.getElementById('btnSilentToggle');
@@ -137,6 +143,8 @@ export function initSightReadingApp() {
   let flashSessionCounts = { good: 0, almost: 0, retry: 0 };
   let flashActiveEventId = null;
 
+  const activeTapPointers = new Set();
+
   let calibSession = null;
   let calibOffsets = [];
   let calibSeenBeats = new Set();
@@ -179,7 +187,14 @@ export function initSightReadingApp() {
     if (calibPanel) calibPanel.classList.add('hidden');
   }
 
+  function releaseAllHeldTaps() {
+    activeTapPointers.clear();
+    if (btnTapPad) btnTapPad.classList.remove('pressed');
+    audio.stopSustainedTrumpetNote(null);
+  }
+
   function stopAllTimersAndAudio() {
+    releaseAllHeldTaps();
     audio.stopAll();
     calibSession = null;
     if (calibPanel) calibPanel.classList.add('hidden');
@@ -257,10 +272,17 @@ export function initSightReadingApp() {
     btnToggleChords.classList.toggle('active', s.showChords);
     btnToggleChords.setAttribute('aria-pressed', String(s.showChords));
     if (btnToggleTapSound) {
-      const tapSoundOn = s.tapSoundEnabled !== false;
-      btnToggleTapSound.classList.toggle('active', tapSoundOn);
-      btnToggleTapSound.setAttribute('aria-pressed', String(tapSoundOn));
-      btnToggleTapSound.textContent = tapSoundOn ? '🔊 タップ音' : '🔇 タップ音OFF';
+      const mode = getTapFeedbackMode();
+      const isActive = mode !== 'off';
+      btnToggleTapSound.classList.toggle('active', isActive);
+      btnToggleTapSound.setAttribute('aria-pressed', String(isActive));
+      if (mode === 'trumpet') {
+        btnToggleTapSound.textContent = '🎺 音符を鳴らす';
+      } else if (mode === 'click') {
+        btnToggleTapSound.textContent = '🔊 クリック音';
+      } else {
+        btnToggleTapSound.textContent = '🔇 タップ音OFF';
+      }
     }
   }
 
@@ -367,6 +389,7 @@ export function initSightReadingApp() {
   }
 
   function finishSwingTapRun() {
+    releaseAllHeldTaps();
     tapTransport = null;
     updateBeatDots(0);
     barTapProgress.style.width = '100%';
@@ -408,14 +431,28 @@ export function initSightReadingApp() {
     renderTapStaff({ showJudgments: false });
   }
 
-  function handleUserTapInput(eventTimeStampMs) {
+  function handleUserTapDown(eventTimeStampMs, pointerId = 'default') {
     if (tapStatus !== 'running' || !tapTransport) return;
     const tapSec = tapTransport.getElapsedPhraseSec(eventTimeStampMs);
-    audio.playTapClick();
-    btnTapPad.classList.add('pressed');
-    setTimeout(() => btnTapPad.classList.remove('pressed'), 80);
 
     const result = judgeTap(tapSec, tapTargets, tapJudgments, state.settings.latencyOffsetMs);
+    const mode = getTapFeedbackMode();
+    if (mode === 'trumpet') {
+      const concertMidi = findNearestTargetPitch(
+        tapPhrase,
+        tapTargets,
+        tapSec,
+        result.matched ? result.eventId : null,
+        state.settings.latencyOffsetMs,
+      );
+      audio.startSustainedTrumpetNote(concertMidi, pointerId);
+    } else if (mode === 'click') {
+      audio.playTapClick();
+    }
+
+    activeTapPointers.add(pointerId);
+    btnTapPad.classList.add('pressed');
+
     if (result.matched && result.eventId) {
       const entry = {
         grade: result.grade,
@@ -428,6 +465,14 @@ export function initSightReadingApp() {
       tapExtraCount += 1;
     }
     showTapToast(result.grade, result.badge, result.diffMs);
+  }
+
+  function handleUserTapUp(pointerId = 'default') {
+    activeTapPointers.delete(pointerId);
+    if (activeTapPointers.size === 0 && btnTapPad) {
+      btnTapPad.classList.remove('pressed');
+    }
+    audio.stopSustainedTrumpetNote(pointerId);
   }
 
   function previewTapPhrase() {
@@ -813,8 +858,14 @@ export function initSightReadingApp() {
 
   if (btnToggleTapSound) {
     btnToggleTapSound.addEventListener('click', () => {
-      state.settings.tapSoundEnabled = state.settings.tapSoundEnabled === false;
-      audio.setTapSoundEnabled(state.settings.tapSoundEnabled);
+      const cur = getTapFeedbackMode();
+      const next = cur === 'trumpet' ? 'click' : cur === 'click' ? 'off' : 'trumpet';
+      state.settings.tapFeedbackMode = next;
+      state.settings.tapSoundEnabled = next !== 'off';
+      audio.setTapSoundEnabled(next === 'click');
+      if (next !== 'trumpet') {
+        audio.stopSustainedTrumpetNote(null);
+      }
       saveAppState(state);
       syncTapSettingsUi();
     });
@@ -843,8 +894,20 @@ export function initSightReadingApp() {
 
   btnTapPad.addEventListener('pointerdown', (e) => {
     e.preventDefault();
-    handleUserTapInput(e.timeStamp);
+    try {
+      btnTapPad.setPointerCapture(e.pointerId);
+    } catch (_err) {
+      // Ignore if pointer capture is unsupported
+    }
+    handleUserTapDown(e.timeStamp, `ptr_${e.pointerId}`);
   });
+
+  const onPadRelease = (e) => {
+    handleUserTapUp(`ptr_${e.pointerId}`);
+  };
+  btnTapPad.addEventListener('pointerup', onPadRelease);
+  btnTapPad.addEventListener('pointercancel', onPadRelease);
+  btnTapPad.addEventListener('lostpointercapture', onPadRelease);
 
   btnResultListen.addEventListener('click', previewTapPhrase);
   btnResultRetry.addEventListener('click', startSwingTapRun);
@@ -1014,7 +1077,7 @@ export function initSightReadingApp() {
       if (e.repeat) return;
       if (state.settings.activeTab === 'tap' && tapStatus === 'running') {
         e.preventDefault();
-        handleUserTapInput(e.timeStamp);
+        handleUserTapDown(e.timeStamp, 'key_space');
       } else if (state.settings.activeTab === 'flash' && (flashState === 'viewing' || flashState === 'hidden')) {
         e.preventDefault();
         revealAndPlayFlashAnswer(1);
@@ -1028,6 +1091,17 @@ export function initSightReadingApp() {
         revealAndPlayFlashAnswer(1);
       }
     }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space') {
+      handleUserTapUp('key_space');
+    }
+  });
+
+  window.addEventListener('blur', releaseAllHeldTaps);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) releaseAllHeldTaps();
   });
 
   // Initialize UI & PWA

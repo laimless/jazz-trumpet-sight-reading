@@ -5,6 +5,7 @@ import {
   DEFAULT_SWING_RATIO,
   beatToSeconds,
   extractTargetOnsets,
+  findNearestTargetPitch,
   judgeTap,
   summarizeTapResults,
 } from '../src/modules/grading.js';
@@ -133,4 +134,34 @@ test('judgeTap handles rapid consecutive swing eighths and triplets 1-to-1 witho
     return r.eventId;
   });
   assert.deepEqual(matchedIds, ['t0', 't1', 't2', 't3']);
+});
+
+test('findNearestTargetPitch resolves matched event pitch, nearest fallback, and empty-phrase default', () => {
+  const phrase = {
+    tempo: 120,
+    feel: 'straight',
+    bars: [
+      {
+        barIndex: 0,
+        events: [
+          { id: 'e0', beat: 0, duration: 1, isRest: false, note: { concertMidi: 60 } },
+          { id: 'e1', beat: 1, duration: 1, isRest: true, note: null },
+          { id: 'e2', beat: 2, duration: 2, isRest: false, note: { concertMidi: 67 } },
+        ],
+      },
+    ],
+  };
+  const targets = [
+    { eventId: 'e0', expectedSec: 0.0 },
+    { eventId: 'e2', expectedSec: 1.0 },
+  ];
+
+  // Matched event ID takes priority
+  assert.equal(findNearestTargetPitch(phrase, targets, 0.9, 'e0', 0), 60);
+  // Unmatched tap uses nearest target onset
+  assert.equal(findNearestTargetPitch(phrase, targets, 0.85, null, 0), 67);
+  // Latency offset shifts lookup window cleanly
+  assert.equal(findNearestTargetPitch(phrase, targets, 0.25, null, 0), 60);
+  // Empty phrase fallback returns Concert Bb3 (58)
+  assert.equal(findNearestTargetPitch({ bars: [] }, [], 0.0, null, 0), 58);
 });

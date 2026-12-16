@@ -17,6 +17,7 @@ export function createDefaultState() {
       activeTab: 'tap', // 'tap' | 'flash'
       silentMode: false,
       tapSoundEnabled: true,
+      tapFeedbackMode: 'trumpet', // 'trumpet' | 'click' | 'off'
       showChords: true,
       latencyOffsetMs: 0,
       tapLevel: 1,
@@ -111,6 +112,12 @@ export function loadAppState() {
         reviewQueue: Array.isArray(parsed.stats && parsed.stats.reviewQueue) ? parsed.stats.reviewQueue : [],
       },
     };
+    if (parsed.settings && !parsed.settings.tapFeedbackMode && parsed.settings.tapSoundEnabled === false) {
+      merged.settings.tapFeedbackMode = 'off';
+    }
+    if (!['trumpet', 'click', 'off'].includes(merged.settings.tapFeedbackMode)) {
+      merged.settings.tapFeedbackMode = 'trumpet';
+    }
     return normalizeDayRollover(merged);
   } catch (_e) {
     return def;
